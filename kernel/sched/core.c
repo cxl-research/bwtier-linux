@@ -4495,6 +4495,7 @@ DEFINE_STATIC_KEY_FALSE(sched_numa_balancing);
 #ifdef CONFIG_NUMA_BALANCING
 
 int sysctl_numa_balancing_mode;
+unsigned long sysctl_numa_balancing_hint_wi = NUMA_HINT_WI_DEFAULT;
 
 static void __set_numabalancing_state(bool enabled)
 {
@@ -4548,6 +4549,56 @@ static int sysctl_numa_balancing(const struct ctl_table *table, int write,
 		__set_numabalancing_state(state);
 	}
 	return err;
+}
+
+/* "w1 w2 w3": pages per period on node 1 (DRAM), node 2 and node 3 (CXL) */
+static int sysctl_numa_balancing_hint(const struct ctl_table *table, int write,
+				      void *buffer, size_t *lenp, loff_t *ppos)
+{
+	unsigned long hint = READ_ONCE(sysctl_numa_balancing_hint_wi);
+	unsigned long sum = 0;
+	char buf[32], *p = buf, *tok;
+	struct ctl_table t;
+	int err, i = 0;
+
+	if (write && !capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	snprintf(buf, sizeof(buf), "%lu %lu %lu", hint & NUMA_HINT_WI_MASK,
+		 (hint >> NUMA_HINT_WI_BITS) & NUMA_HINT_WI_MASK,
+		 (hint >> (2 * NUMA_HINT_WI_BITS)) & NUMA_HINT_WI_MASK);
+
+	t = *table;
+	t.data = buf;
+	t.maxlen = sizeof(buf);
+	err = proc_dostring(&t, write, buffer, lenp, ppos);
+	if (err || !write)
+		return err;
+
+	hint = 0;
+	while ((tok = strsep(&p, " \t"))) {
+		int nid = NUMA_HINT_WI_FIRST_NID + i;
+		u16 w;
+
+		if (!*tok)
+			continue;
+		if (i == NUMA_HINT_WI_NR)
+			return -EINVAL;
+		err = kstrtou16(tok, 10, &w);
+		if (err)
+			return err;
+		/* A node that is given pages must exist and have memory */
+		if (i && w && (nid >= nr_node_ids || !node_state(nid, N_MEMORY)))
+			return -EINVAL;
+		hint |= (unsigned long)w << (i * NUMA_HINT_WI_BITS);
+		sum += w;
+		i++;
+	}
+	if (i != NUMA_HINT_WI_NR || !sum)
+		return -EINVAL;
+
+	WRITE_ONCE(sysctl_numa_balancing_hint_wi, hint);
+	return 0;
 }
 #endif /* CONFIG_PROC_SYSCTL */
 #endif /* CONFIG_NUMA_BALANCING */
@@ -4661,6 +4712,13 @@ static const struct ctl_table sched_core_sysctls[] = {
 		.proc_handler	= sysctl_numa_balancing,
 		.extra1		= SYSCTL_ZERO,
 		.extra2		= SYSCTL_FOUR,
+	},
+	{
+		.procname	= "numa_balancing_hint_wi_ratio",
+		.data		= NULL, /* filled in by handler */
+		.maxlen		= 32,
+		.mode		= 0644,
+		.proc_handler	= sysctl_numa_balancing_hint,
 	},
 #endif /* CONFIG_NUMA_BALANCING */
 };

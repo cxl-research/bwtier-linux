@@ -170,6 +170,14 @@ extern bool vma_migratable(struct vm_area_struct *vma);
 
 int mpol_misplaced(struct folio *folio, struct vm_fault *vmf,
 					unsigned long addr);
+#ifdef CONFIG_NUMA_BALANCING
+int numa_hint_wi_nid(unsigned long addr, unsigned int order);
+#else
+static inline int numa_hint_wi_nid(unsigned long addr, unsigned int order)
+{
+	return NUMA_NO_NODE;
+}
+#endif
 extern void mpol_put_task_policy(struct task_struct *);
 
 static inline bool mpol_is_preferred_many(struct mempolicy *pol)
@@ -291,6 +299,11 @@ static inline int mpol_misplaced(struct folio *folio,
 				 unsigned long address)
 {
 	return -1; /* no node preference */
+}
+
+static inline int numa_hint_wi_nid(unsigned long addr, unsigned int order)
+{
+	return NUMA_NO_NODE;
 }
 
 static inline void mpol_put_task_policy(struct task_struct *task)

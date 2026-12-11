@@ -730,6 +730,23 @@ different types of memory (represented as different NUMA nodes) to
 place the hot pages in the fast memory.  This is implemented based on
 unmapping and page fault too.
 
+numa_balancing_hint_wi_ratio
+============================
+
+Target interleaving of pages over node 1 (DRAM) and nodes 2 and 3 (CXL), as
+three weights.  With ``48 8 8``, of every 64 virtually contiguous pages the
+first 48 belong on node 1, the next 8 on node 2 and the last 8 on node 3.  The
+period is the sum of the weights.  Large folios are counted as one unit.
+
+A NUMA hinting fault then migrates a page to the node given by its virtual
+address instead of the node of the accessing CPU.  All other NUMA balancing
+checks are unchanged.  The hint applies to faults taken on CPUs of node 1, and
+to memory whose policy leaves placement to NUMA balancing (such as the default
+policy).  NUMA_BALANCING_NORMAL must be set in ``numa_balancing``, as pages in
+DRAM are not scanned otherwise.
+
+The default, ``64 0 0``, has no CXL share and leaves NUMA balancing unchanged.
+
 numa_balancing_promote_rate_limit_MBps
 ======================================
 

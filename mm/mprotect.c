@@ -154,6 +154,13 @@ static bool prot_numa_skip(struct vm_area_struct *vma, unsigned long addr,
 	 * a single-threaded process is running on.
 	 */
 	nid = folio_nid(folio);
+	if (target_node != NUMA_NO_NODE) {
+		/* With an interleaving hint, the target depends on the address */
+		int hintnid = numa_hint_wi_nid(addr, folio_order(folio));
+
+		if (hintnid != NUMA_NO_NODE)
+			target_node = hintnid;
+	}
 	if (target_node == nid)
 		goto skip;
 

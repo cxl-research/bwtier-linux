@@ -85,6 +85,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/numa_balancing.h>
+#include <linux/sched/sysctl.h>
 #include <linux/sched/task.h>
 #include <linux/nodemask.h>
 #include <linux/cpuset.h>
@@ -2892,6 +2893,47 @@ static void sp_free(struct sp_node *n)
 	kmem_cache_free(sn_cache, n);
 }
 
+#ifdef CONFIG_NUMA_BALANCING
+/**
+ * numa_hint_wi_nid - target node of an address under the interleaving hint
+ * @addr: virtual address of the page
+ * @order: order of the folio that maps @addr
+ *
+ * The virtual address space is divided into periods of (w1 + w2 + w3) folios.
+ * The first w1 folios of a period belong on node 1 (DRAM), the next w2 on node
+ * 2 and the last w3 on node 3 (CXL).  Like weighted interleaving, the index
+ * counts folios and not base pages; otherwise a PMD-mapped THP, whose address
+ * is always aligned to 512 pages, would always be at the start of a period.
+ *
+ * Return: the target node, or NUMA_NO_NODE if the hint does not apply: no CXL
+ * share is configured (the default, "64 0 0"), or the current CPU is not on
+ * the DRAM node that the hint describes.  The caller then uses the normal
+ * NUMA balancing target.
+ */
+int numa_hint_wi_nid(unsigned long addr, unsigned int order)
+{
+	unsigned long hint = READ_ONCE(sysctl_numa_balancing_hint_wi);
+	unsigned long w1, w2, w3, idx;
+
+	if (likely(!(hint >> NUMA_HINT_WI_BITS)))
+		return NUMA_NO_NODE;
+
+	if (numa_node_id() != NUMA_HINT_WI_FIRST_NID)
+		return NUMA_NO_NODE;
+
+	w1 = hint & NUMA_HINT_WI_MASK;
+	w2 = (hint >> NUMA_HINT_WI_BITS) & NUMA_HINT_WI_MASK;
+	w3 = (hint >> (2 * NUMA_HINT_WI_BITS)) & NUMA_HINT_WI_MASK;
+
+	idx = (addr >> (PAGE_SHIFT + order)) % (w1 + w2 + w3);
+	if (idx < w1)
+		return NUMA_HINT_WI_FIRST_NID;
+	if (idx < w1 + w2)
+		return NUMA_HINT_WI_FIRST_NID + 1;
+	return NUMA_HINT_WI_FIRST_NID + 2;
+}
+#endif
+
 /**
  * mpol_misplaced - check whether current folio node is valid in policy
  *
@@ -2917,6 +2959,7 @@ int mpol_misplaced(struct folio *folio, struct vm_fault *vmf,
 	int thiscpu = raw_smp_processor_id();
 	int thisnid = numa_node_id();
 	int polnid = NUMA_NO_NODE;
+	int hintnid = NUMA_NO_NODE;
 	int ret = NUMA_NO_NODE;
 
 	/*
@@ -2927,6 +2970,24 @@ int mpol_misplaced(struct folio *folio, struct vm_fault *vmf,
 	pol = get_vma_policy(vma, addr, folio_order(folio), &ilx);
 	if (!(pol->flags & MPOL_F_MOF))
 		goto out;
+
+	/*
+	 * Where NUMA balancing picks the node (MPOL_F_MORON), the interleaving
+	 * hint replaces "the node of the accessing CPU" as the target.  The
+	 * default task policy is MPOL_PREFERRED and does not restrict nodes;
+	 * an explicit nodemask does.
+	 */
+	if (pol->flags & MPOL_F_MORON) {
+		hintnid = numa_hint_wi_nid(addr, folio_order(folio));
+		if (hintnid != NUMA_NO_NODE && pol->mode != MPOL_PREFERRED &&
+		    !node_isset(hintnid, pol->nodes))
+			hintnid = NUMA_NO_NODE;
+	}
+	if (hintnid != NUMA_NO_NODE) {
+		if (curnid == hintnid)
+			goto out;
+		goto moron;
+	}
 
 	switch (pol->mode) {
 	case MPOL_INTERLEAVE:
@@ -2986,9 +3047,13 @@ int mpol_misplaced(struct folio *folio, struct vm_fault *vmf,
 		BUG();
 	}
 
-	/* Migrate the folio towards the node whose CPU is referencing it */
+moron:
+	/*
+	 * Migrate the folio towards the node whose CPU is referencing it, or
+	 * towards its place in the hinted interleaving.
+	 */
 	if (pol->flags & MPOL_F_MORON) {
-		polnid = thisnid;
+		polnid = hintnid != NUMA_NO_NODE ? hintnid : thisnid;
 
 		if (!should_numa_migrate_memory(current, folio, curnid,
 						thiscpu))
