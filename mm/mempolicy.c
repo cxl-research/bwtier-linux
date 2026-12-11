@@ -1654,7 +1654,8 @@ static inline int sanitize_mpol_flags(int *mode, unsigned short *flags)
 	if ((*flags & MPOL_F_STATIC_NODES) && (*flags & MPOL_F_RELATIVE_NODES))
 		return -EINVAL;
 	if (*flags & MPOL_F_NUMA_BALANCING) {
-		if (*mode == MPOL_BIND || *mode == MPOL_PREFERRED_MANY)
+		if (*mode == MPOL_BIND || *mode == MPOL_PREFERRED_MANY ||
+		    *mode == MPOL_WEIGHTED_INTERLEAVE)
 			*flags |= (MPOL_F_MOF | MPOL_F_MORON);
 		else
 			return -EINVAL;
@@ -1973,7 +1974,11 @@ struct mempolicy *get_vma_policy(struct vm_area_struct *vma,
 	pol = __get_vma_policy(vma, addr, ilx);
 	if (!pol)
 		pol = get_task_policy(current);
-	if (pol->mode == MPOL_INTERLEAVE ||
+	if (pol->mode == MPOL_WEIGHTED_INTERLEAVE &&
+	    (pol->flags & MPOL_F_MORON) && !(pol->flags & MPOL_F_SHARED)) {
+		/* Same index as the NUMA balancing interleaving hint */
+		*ilx = addr >> (PAGE_SHIFT + order);
+	} else if (pol->mode == MPOL_INTERLEAVE ||
 	    pol->mode == MPOL_WEIGHTED_INTERLEAVE) {
 		*ilx += vma->vm_pgoff >> order;
 		*ilx += (addr - vma->vm_start) >> (PAGE_SHIFT + order);
@@ -2127,6 +2132,40 @@ static unsigned int read_once_policy_nodemask(struct mempolicy *pol,
 	return nodes_weight(*mask);
 }
 
+#ifdef CONFIG_NUMA_BALANCING
+/*
+ * wi_hint_layout_nid - node of folio index @idx in the interleaving hint layout
+ *
+ * A period of w2 + w1 + w3 folios is laid out as [node 2 | node 1 | node 3]:
+ * DRAM in the middle.  When the CXL share changes by 2c with w2 == w3, the
+ * boundary on each side of the DRAM block moves by c, so c folios move between
+ * node 1 and each CXL node and none move between the two CXL nodes.
+ */
+static int wi_hint_layout_nid(unsigned long idx, unsigned long w1,
+			      unsigned long w2, unsigned long w3)
+{
+	idx %= w1 + w2 + w3;
+	if (idx < w2)
+		return NUMA_HINT_WI_FIRST_NID + 1;
+	if (idx < w2 + w1)
+		return NUMA_HINT_WI_FIRST_NID;
+	return NUMA_HINT_WI_FIRST_NID + 2;
+}
+
+/* The nodes that the hint describes: exactly node 1 and the two after it. */
+static bool wi_hint_nodemask(const nodemask_t *mask)
+{
+	int i;
+
+	if (nodes_weight(*mask) != NUMA_HINT_WI_NR)
+		return false;
+	for (i = 0; i < NUMA_HINT_WI_NR; i++)
+		if (!node_isset(NUMA_HINT_WI_FIRST_NID + i, *mask))
+			return false;
+	return true;
+}
+#endif
+
 static unsigned int weighted_interleave_nid(struct mempolicy *pol, pgoff_t ilx)
 {
 	struct weighted_interleave_state *state;
@@ -2147,6 +2186,24 @@ static unsigned int weighted_interleave_nid(struct mempolicy *pol, pgoff_t ilx)
 	/* Uninitialized wi_state means we should assume all weights are 1 */
 	if (state)
 		table = state->iw_table;
+
+#ifdef CONFIG_NUMA_BALANCING
+	/*
+	 * Weighted interleaving with MPOL_F_NUMA_BALANCING over the hinted
+	 * nodes: place pages in the layout of the interleaving hint, with the
+	 * weights of this policy, so that NUMA balancing finds them in place
+	 * when the hint has the same ratio.
+	 */
+	if ((pol->flags & MPOL_F_MORON) && wi_hint_nodemask(&nodemask)) {
+		unsigned long w[NUMA_HINT_WI_NR];
+		int i;
+
+		for (i = 0; i < NUMA_HINT_WI_NR; i++)
+			w[i] = table ? table[NUMA_HINT_WI_FIRST_NID + i] : 1;
+		rcu_read_unlock();
+		return wi_hint_layout_nid(ilx, w[0], w[1], w[2]);
+	}
+#endif
 
 	/* calculate the total weight */
 	for_each_node_mask(nid, nodemask)
@@ -2900,8 +2957,9 @@ static void sp_free(struct sp_node *n)
  * @order: order of the folio that maps @addr
  *
  * The virtual address space is divided into periods of (w1 + w2 + w3) folios.
- * The first w1 folios of a period belong on node 1 (DRAM), the next w2 on node
- * 2 and the last w3 on node 3 (CXL).  Like weighted interleaving, the index
+ * The first w2 folios of a period belong on node 2 (CXL), the next w1 on node
+ * 1 (DRAM) and the last w3 on node 3 (CXL); see wi_hint_layout_nid().  Like
+ * weighted interleaving, the index
  * counts folios and not base pages; otherwise a PMD-mapped THP, whose address
  * is always aligned to 512 pages, would always be at the start of a period.
  *
@@ -2925,12 +2983,8 @@ int numa_hint_wi_nid(unsigned long addr, unsigned int order)
 	w2 = (hint >> NUMA_HINT_WI_BITS) & NUMA_HINT_WI_MASK;
 	w3 = (hint >> (2 * NUMA_HINT_WI_BITS)) & NUMA_HINT_WI_MASK;
 
-	idx = (addr >> (PAGE_SHIFT + order)) % (w1 + w2 + w3);
-	if (idx < w1)
-		return NUMA_HINT_WI_FIRST_NID;
-	if (idx < w1 + w2)
-		return NUMA_HINT_WI_FIRST_NID + 1;
-	return NUMA_HINT_WI_FIRST_NID + 2;
+	idx = addr >> (PAGE_SHIFT + order);
+	return wi_hint_layout_nid(idx, w1, w2, w3);
 }
 #endif
 
