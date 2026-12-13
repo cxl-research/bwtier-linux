@@ -1653,7 +1653,8 @@ static inline int sanitize_mpol_flags(int *mode, unsigned short *flags)
 	if ((*flags & MPOL_F_STATIC_NODES) && (*flags & MPOL_F_RELATIVE_NODES))
 		return -EINVAL;
 	if (*flags & MPOL_F_NUMA_BALANCING) {
-		if (*mode == MPOL_BIND || *mode == MPOL_PREFERRED_MANY)
+		if (*mode == MPOL_BIND || *mode == MPOL_PREFERRED_MANY ||
+		    *mode == MPOL_WEIGHTED_INTERLEAVE)
 			*flags |= (MPOL_F_MOF | MPOL_F_MORON);
 		else
 			return -EINVAL;
@@ -1972,7 +1973,11 @@ struct mempolicy *get_vma_policy(struct vm_area_struct *vma,
 	pol = __get_vma_policy(vma, addr, ilx);
 	if (!pol)
 		pol = get_task_policy(current);
-	if (pol->mode == MPOL_INTERLEAVE ||
+	if (pol->mode == MPOL_WEIGHTED_INTERLEAVE &&
+	    (pol->flags & MPOL_F_MORON) && !(pol->flags & MPOL_F_SHARED)) {
+		/* Same index as the DAMOS interleaving hint (vaddr) */
+		*ilx = addr >> (PAGE_SHIFT + order);
+	} else if (pol->mode == MPOL_INTERLEAVE ||
 	    pol->mode == MPOL_WEIGHTED_INTERLEAVE) {
 		*ilx += vma->vm_pgoff >> order;
 		*ilx += (addr - vma->vm_start) >> (PAGE_SHIFT + order);
@@ -2126,6 +2131,31 @@ static unsigned int read_once_policy_nodemask(struct mempolicy *pol,
 	return nodes_weight(*mask);
 }
 
+/*
+ * Weighted interleaving with MPOL_F_NUMA_BALANCING over exactly nodes 1, 2 and
+ * 3 allocates in the layout of the DAMOS interleaving hint (damon_wi_hint_nid()):
+ * a period of w2 + w1 + w3 folios is [node 2 | node 1 | node 3], indexed by the
+ * virtual folio number.  A task can then start at a given interleaving and have
+ * DAMOS tune it from there without first reshuffling its pages.  Ported from
+ * the autonuma-interleaved branch.
+ */
+static bool wi_hint_nodemask(const nodemask_t *mask)
+{
+	return nodes_weight(*mask) == 3 && node_isset(1, *mask) &&
+		node_isset(2, *mask) && node_isset(3, *mask);
+}
+
+static int wi_hint_layout_nid(unsigned long idx, unsigned long w1,
+			      unsigned long w2, unsigned long w3)
+{
+	idx %= w1 + w2 + w3;
+	if (idx < w2)
+		return 2;
+	if (idx < w2 + w1)
+		return 1;
+	return 3;
+}
+
 static unsigned int weighted_interleave_nid(struct mempolicy *pol, pgoff_t ilx)
 {
 	struct weighted_interleave_state *state;
@@ -2146,6 +2176,15 @@ static unsigned int weighted_interleave_nid(struct mempolicy *pol, pgoff_t ilx)
 	/* Uninitialized wi_state means we should assume all weights are 1 */
 	if (state)
 		table = state->iw_table;
+
+	if ((pol->flags & MPOL_F_MORON) && wi_hint_nodemask(&nodemask)) {
+		unsigned long w1 = table ? table[1] : 1;
+		unsigned long w2 = table ? table[2] : 1;
+		unsigned long w3 = table ? table[3] : 1;
+
+		rcu_read_unlock();
+		return wi_hint_layout_nid(ilx, w1, w2, w3);
+	}
 
 	/* calculate the total weight */
 	for_each_node_mask(nid, nodemask)
