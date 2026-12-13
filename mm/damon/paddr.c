@@ -306,6 +306,93 @@ put_folio:
 	return damon_pa_core_addr(applied * PAGE_SIZE, addr_unit);
 }
 
+
+/*
+ * Destination node of @folio, with folio index @idx, for scheme @s whose
+ * target is @t, or NUMA_NO_NODE if the folio should stay where it is.
+ *
+ * migrate_{hot,cold}_interleaved: the node of the interleaving hint, if it
+ * is allowed and the folio is not there yet.  migrate_{hot,cold} with more
+ * than one allowed node (@s->target_nids): folios already on an allowed node
+ * stay; the others are spread over the allowed nodes in equal shares.
+ */
+static int damos_migrate_dest_nid(struct damos *s, struct damon_target *t,
+		struct folio *folio, unsigned long idx)
+{
+	int cur = folio_nid(folio);
+	int nid;
+
+	if (damos_action_is_interleaved(s->action)) {
+		nid = damon_wi_hint_nid(t->wi_hint, idx);
+		if (!damos_target_nid_allowed(s, nid))
+			return NUMA_NO_NODE;
+	} else {
+		unsigned long mask = s->target_nids;
+		unsigned int nth;
+
+		if (cur < BITS_PER_LONG && (mask & BIT(cur)))
+			return NUMA_NO_NODE;
+		nth = idx % hweight_long(mask);
+		nid = find_first_bit(&mask, BITS_PER_LONG);
+		while (nth--)
+			nid = find_next_bit(&mask, BITS_PER_LONG, nid + 1);
+	}
+	return nid == cur ? NUMA_NO_NODE : nid;
+}
+
+/*
+ * paddr version of damos_va_migrate_interleaved().  There is no virtual
+ * address here, so the folio index is the physical frame number divided by
+ * the folio size.
+ */
+static unsigned long damos_pa_migrate_interleaved(struct damon_target *t,
+		struct damon_region *r, unsigned long addr_unit, struct damos *s,
+		unsigned long *sz_filter_passed)
+{
+	struct list_head *lists;
+	phys_addr_t addr, applied = 0;
+	struct folio *folio = NULL;
+	int nid;
+
+	lists = kmalloc_array(BITS_PER_LONG, sizeof(*lists), GFP_KERNEL);
+	if (!lists)
+		return 0;
+	for (nid = 0; nid < BITS_PER_LONG; nid++)
+		INIT_LIST_HEAD(&lists[nid]);
+
+	addr = damon_pa_phys_addr(r->ar.start, addr_unit);
+	while (addr < damon_pa_phys_addr(r->ar.end, addr_unit)) {
+		folio = damon_get_folio(PHYS_PFN(addr));
+		if (damon_pa_invalid_damos_folio(folio, s)) {
+			addr += PAGE_SIZE;
+			continue;
+		}
+		if (damos_pa_filter_out(s, folio))
+			goto put_folio;
+		*sz_filter_passed += folio_size(folio) / addr_unit;
+
+		nid = damos_migrate_dest_nid(s, t, folio,
+				folio_pfn(folio) >> folio_order(folio));
+		if (nid == NUMA_NO_NODE || nid >= BITS_PER_LONG)
+			goto put_folio;
+		if (!folio_isolate_lru(folio))
+			goto put_folio;
+		list_add(&folio->lru, &lists[nid]);
+put_folio:
+		addr += folio_size(folio);
+		folio_put(folio);
+	}
+	for (nid = 0; nid < BITS_PER_LONG; nid++) {
+		if (list_empty(&lists[nid]))
+			continue;
+		applied += damon_migrate_pages(&lists[nid], nid);
+		cond_resched();
+	}
+	s->last_applied = folio;
+	kfree(lists);
+	return damon_pa_core_addr(applied * PAGE_SIZE, addr_unit);
+}
+
 static unsigned long damon_pa_stat(struct damon_region *r,
 		unsigned long addr_unit, struct damos *s,
 		unsigned long *sz_filter_passed)
@@ -350,7 +437,14 @@ static unsigned long damon_pa_apply_scheme(struct damon_ctx *ctx,
 				sz_filter_passed);
 	case DAMOS_MIGRATE_HOT:
 	case DAMOS_MIGRATE_COLD:
+		if (scheme->target_nids)
+			return damos_pa_migrate_interleaved(t, r, aunit, scheme,
+					sz_filter_passed);
 		return damon_pa_migrate(r, aunit, scheme, sz_filter_passed);
+	case DAMOS_MIGRATE_HOT_INTERLEAVED:
+	case DAMOS_MIGRATE_COLD_INTERLEAVED:
+		return damos_pa_migrate_interleaved(t, r, aunit, scheme,
+				sz_filter_passed);
 	case DAMOS_STAT:
 		return damon_pa_stat(r, aunit, scheme, sz_filter_passed);
 	default:
@@ -372,8 +466,10 @@ static int damon_pa_scheme_score(struct damon_ctx *context,
 	case DAMOS_LRU_DEPRIO:
 		return damon_cold_score(context, r, scheme);
 	case DAMOS_MIGRATE_HOT:
+	case DAMOS_MIGRATE_HOT_INTERLEAVED:
 		return damon_hot_score(context, r, scheme);
 	case DAMOS_MIGRATE_COLD:
+	case DAMOS_MIGRATE_COLD_INTERLEAVED:
 		return damon_cold_score(context, r, scheme);
 	default:
 		break;

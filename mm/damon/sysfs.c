@@ -214,11 +214,16 @@ struct damon_sysfs_target {
 	struct kobject kobj;
 	struct damon_sysfs_regions *regions;
 	int pid;
+	unsigned int wi_hint[DAMON_WI_HINT_NR];
 };
 
 static struct damon_sysfs_target *damon_sysfs_target_alloc(void)
 {
-	return kzalloc(sizeof(struct damon_sysfs_target), GFP_KERNEL);
+	struct damon_sysfs_target *t = kzalloc(sizeof(*t), GFP_KERNEL);
+
+	if (t)
+		t->wi_hint[0] = 64;
+	return t;
 }
 
 static int damon_sysfs_target_add_dirs(struct damon_sysfs_target *target)
@@ -265,6 +270,39 @@ static ssize_t pid_target_store(struct kobject *kobj,
 	return count;
 }
 
+static ssize_t interleaving_hint_show(struct kobject *kobj,
+		struct kobj_attribute *attr, char *buf)
+{
+	struct damon_sysfs_target *target = container_of(kobj,
+			struct damon_sysfs_target, kobj);
+
+	return sysfs_emit(buf, "%u %u %u\n", target->wi_hint[0],
+			target->wi_hint[1], target->wi_hint[2]);
+}
+
+/*
+ * Three weights, of node 1 (DRAM), node 2 and node 3 (CXL).  Not all zero,
+ * each at most 65535.  Takes effect when the context is committed.
+ */
+static ssize_t interleaving_hint_store(struct kobject *kobj,
+		struct kobj_attribute *attr, const char *buf, size_t count)
+{
+	struct damon_sysfs_target *target = container_of(kobj,
+			struct damon_sysfs_target, kobj);
+	unsigned int w[DAMON_WI_HINT_NR];
+	char tail;
+	int n;
+
+	n = sscanf(buf, "%u %u %u %c", &w[0], &w[1], &w[2], &tail);
+	if (n != 3)
+		return -EINVAL;
+	if (!(w[0] + w[1] + w[2]) || w[0] > 65535 || w[1] > 65535 ||
+			w[2] > 65535)
+		return -EINVAL;
+	memcpy(target->wi_hint, w, sizeof(w));
+	return count;
+}
+
 static void damon_sysfs_target_release(struct kobject *kobj)
 {
 	kfree(container_of(kobj, struct damon_sysfs_target, kobj));
@@ -273,8 +311,12 @@ static void damon_sysfs_target_release(struct kobject *kobj)
 static struct kobj_attribute damon_sysfs_target_pid_attr =
 		__ATTR_RW_MODE(pid_target, 0600);
 
+static struct kobj_attribute damon_sysfs_target_interleaving_hint_attr =
+		__ATTR_RW_MODE(interleaving_hint, 0600);
+
 static struct attribute *damon_sysfs_target_attrs[] = {
 	&damon_sysfs_target_pid_attr.attr,
+	&damon_sysfs_target_interleaving_hint_attr.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(damon_sysfs_target);
@@ -1541,6 +1583,7 @@ static int damon_sysfs_add_target(struct damon_sysfs_target *sys_target,
 
 	if (!t)
 		return -ENOMEM;
+	memcpy(t->wi_hint, sys_target->wi_hint, sizeof(t->wi_hint));
 	damon_add_target(ctx, t);
 	if (damon_target_has_pid(ctx)) {
 		t->pid = find_get_pid(sys_target->pid);

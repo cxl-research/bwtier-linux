@@ -1066,6 +1066,155 @@ put_folio:
 	return 0;
 }
 
+
+/*
+ * Destination node of @folio, with folio index @idx, for scheme @s whose
+ * target is @t, or NUMA_NO_NODE if the folio should stay where it is.
+ *
+ * migrate_{hot,cold}_interleaved: the node of the interleaving hint, if it
+ * is allowed and the folio is not there yet.  migrate_{hot,cold} with more
+ * than one allowed node (@s->target_nids): folios already on an allowed node
+ * stay; the others are spread over the allowed nodes in equal shares.
+ */
+static int damos_migrate_dest_nid(struct damos *s, struct damon_target *t,
+		struct folio *folio, unsigned long idx)
+{
+	int cur = folio_nid(folio);
+	int nid;
+
+	if (damos_action_is_interleaved(s->action)) {
+		nid = damon_wi_hint_nid(t->wi_hint, idx);
+		if (!damos_target_nid_allowed(s, nid))
+			return NUMA_NO_NODE;
+	} else {
+		unsigned long mask = s->target_nids;
+		unsigned int nth;
+
+		if (cur < BITS_PER_LONG && (mask & BIT(cur)))
+			return NUMA_NO_NODE;
+		nth = idx % hweight_long(mask);
+		nid = find_first_bit(&mask, BITS_PER_LONG);
+		while (nth--)
+			nid = find_next_bit(&mask, BITS_PER_LONG, nid + 1);
+	}
+	return nid == cur ? NUMA_NO_NODE : nid;
+}
+
+struct damos_va_migrate_nodes_private {
+	struct list_head *lists;	/* one per node id < BITS_PER_LONG */
+	struct damos *scheme;
+	struct damon_target *target;
+};
+
+static void damos_va_migrate_nodes_add(struct damos_va_migrate_nodes_private *priv,
+		struct folio *folio, unsigned long addr)
+{
+	unsigned long idx = addr >> (PAGE_SHIFT + folio_order(folio));
+	int nid = damos_migrate_dest_nid(priv->scheme, priv->target, folio, idx);
+
+	if (nid == NUMA_NO_NODE || nid >= BITS_PER_LONG)
+		return;
+	if (!folio_isolate_lru(folio))
+		return;
+	list_add(&folio->lru, &priv->lists[nid]);
+}
+
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+static int damos_va_migrate_nodes_pmd_entry(pmd_t *pmd, unsigned long addr,
+		unsigned long next, struct mm_walk *walk)
+{
+	struct damos_va_migrate_nodes_private *priv = walk->private;
+	struct folio *folio;
+	spinlock_t *ptl;
+	pmd_t pmde;
+
+	ptl = pmd_lock(walk->mm, pmd);
+	pmde = pmdp_get(pmd);
+	if (!pmd_present(pmde) || !pmd_trans_huge(pmde))
+		goto unlock;
+	walk->action = ACTION_CONTINUE;
+	folio = damon_get_folio(pmd_pfn(pmde));
+	if (!folio)
+		goto unlock;
+	if (!damos_va_filter_out(priv->scheme, folio, walk->vma, addr, NULL, pmd))
+		damos_va_migrate_nodes_add(priv, folio, addr);
+	folio_put(folio);
+unlock:
+	spin_unlock(ptl);
+	return 0;
+}
+#else
+#define damos_va_migrate_nodes_pmd_entry NULL
+#endif /* CONFIG_TRANSPARENT_HUGEPAGE */
+
+static int damos_va_migrate_nodes_pte_entry(pte_t *pte, unsigned long addr,
+		unsigned long next, struct mm_walk *walk)
+{
+	struct damos_va_migrate_nodes_private *priv = walk->private;
+	struct folio *folio;
+	pte_t ptent;
+
+	ptent = ptep_get(pte);
+	if (pte_none(ptent) || !pte_present(ptent))
+		return 0;
+	folio = damon_get_folio(pte_pfn(ptent));
+	if (!folio)
+		return 0;
+	if (!damos_va_filter_out(priv->scheme, folio, walk->vma, addr, pte, NULL))
+		damos_va_migrate_nodes_add(priv, folio, addr);
+	folio_put(folio);
+	return 0;
+}
+
+/*
+ * Migrate the folios of region @r to the nodes given by
+ * damos_migrate_dest_nid(): the interleaving hint for the interleaved
+ * actions, or an equal spread over @s->target_nids.  The folio index is the
+ * virtual address divided by the folio size, so a THP keeps one node.
+ */
+static unsigned long damos_va_migrate_interleaved(struct damon_target *target,
+		struct damon_region *r, struct damos *s,
+		unsigned long *sz_filter_passed)
+{
+	struct damos_va_migrate_nodes_private priv = {
+		.scheme = s,
+		.target = target,
+	};
+	struct mm_walk_ops walk_ops = {
+		.pmd_entry = damos_va_migrate_nodes_pmd_entry,
+		.pte_entry = damos_va_migrate_nodes_pte_entry,
+		.walk_lock = PGWALK_RDLOCK,
+	};
+	struct mm_struct *mm;
+	unsigned long applied = 0;
+	int nid;
+
+	priv.lists = kmalloc_array(BITS_PER_LONG, sizeof(*priv.lists),
+			GFP_KERNEL);
+	if (!priv.lists)
+		return 0;
+	for (nid = 0; nid < BITS_PER_LONG; nid++)
+		INIT_LIST_HEAD(&priv.lists[nid]);
+
+	mm = damon_get_mm(target);
+	if (!mm)
+		goto free_lists;
+	mmap_read_lock(mm);
+	walk_page_range(mm, r->ar.start, r->ar.end, &walk_ops, &priv);
+	mmap_read_unlock(mm);
+	mmput(mm);
+
+	for (nid = 0; nid < BITS_PER_LONG; nid++) {
+		if (list_empty(&priv.lists[nid]))
+			continue;
+		applied += damon_migrate_pages(&priv.lists[nid], nid);
+		cond_resched();
+	}
+free_lists:
+	kfree(priv.lists);
+	return applied * PAGE_SIZE;
+}
+
 /*
  * Functions for the target validity check and cleanup
  */
@@ -1289,7 +1438,14 @@ static unsigned long damon_va_apply_scheme(struct damon_ctx *ctx,
 		break;
 	case DAMOS_MIGRATE_HOT:
 	case DAMOS_MIGRATE_COLD:
+		if (scheme->target_nids && !scheme->migrate_dests.nr_dests)
+			return damos_va_migrate_interleaved(t, r, scheme,
+					sz_filter_passed);
 		return damos_va_migrate(t, r, scheme, sz_filter_passed);
+	case DAMOS_MIGRATE_HOT_INTERLEAVED:
+	case DAMOS_MIGRATE_COLD_INTERLEAVED:
+		return damos_va_migrate_interleaved(t, r, scheme,
+				sz_filter_passed);
 	case DAMOS_STAT:
 		return damos_va_stat(t, r, scheme, sz_filter_passed);
 	default:
@@ -1311,8 +1467,10 @@ static int damon_va_scheme_score(struct damon_ctx *context,
 	case DAMOS_PAGEOUT:
 		return damon_cold_score(context, r, scheme);
 	case DAMOS_MIGRATE_HOT:
+	case DAMOS_MIGRATE_HOT_INTERLEAVED:
 		return damon_hot_score(context, r, scheme);
 	case DAMOS_MIGRATE_COLD:
+	case DAMOS_MIGRATE_COLD_INTERLEAVED:
 		return damon_cold_score(context, r, scheme);
 	default:
 		break;

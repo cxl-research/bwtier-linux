@@ -1927,6 +1927,7 @@ struct damon_sysfs_scheme {
 	struct damon_sysfs_stats *stats;
 	struct damon_sysfs_scheme_regions *tried_regions;
 	int target_nid;
+	unsigned long target_nids;
 	struct damos_sysfs_dests *dests;
 };
 
@@ -1973,6 +1974,14 @@ static struct damos_sysfs_action_name damos_sysfs_action_names[] = {
 		.name = "migrate_cold",
 	},
 	{
+		.action = DAMOS_MIGRATE_HOT_INTERLEAVED,
+		.name = "migrate_hot_interleaved",
+	},
+	{
+		.action = DAMOS_MIGRATE_COLD_INTERLEAVED,
+		.name = "migrate_cold_interleaved",
+	},
+	{
 		.action = DAMOS_STAT,
 		.name = "stat",
 	},
@@ -1990,6 +1999,7 @@ static struct damon_sysfs_scheme *damon_sysfs_scheme_alloc(
 	scheme->action = action;
 	scheme->apply_interval_us = apply_interval_us;
 	scheme->target_nid = NUMA_NO_NODE;
+	scheme->target_nids = 0;
 	return scheme;
 }
 
@@ -2292,19 +2302,57 @@ static ssize_t target_nid_show(struct kobject *kobj,
 	struct damon_sysfs_scheme *scheme = container_of(kobj,
 			struct damon_sysfs_scheme, kobj);
 
+	if (scheme->target_nids)
+		return sysfs_emit(buf, "%*pbl\n", BITS_PER_LONG,
+				&scheme->target_nids);
 	return sysfs_emit(buf, "%d\n", scheme->target_nid);
 }
 
+/*
+ * One node id, as before, or a comma-separated list of node ids, e.g. "2,3".
+ * A list of more than one node sets the allowed destination nodes; see
+ * &struct damos->target_nids.
+ */
 static ssize_t target_nid_store(struct kobject *kobj,
 		struct kobj_attribute *attr, const char *buf, size_t count)
 {
 	struct damon_sysfs_scheme *scheme = container_of(kobj,
 			struct damon_sysfs_scheme, kobj);
-	int err = 0;
+	char *str, *cur, *tok;
+	unsigned long mask = 0;
+	int first = NUMA_NO_NODE, nr = 0, nid, err = 0;
 
-	/* TODO: error handling for target_nid range. */
-	err = kstrtoint(buf, 0, &scheme->target_nid);
-
+	str = kstrdup(strim((char *)buf), GFP_KERNEL);
+	if (!str)
+		return -ENOMEM;
+	cur = str;
+	while ((tok = strsep(&cur, ",")) != NULL) {
+		err = kstrtoint(strim(tok), 0, &nid);
+		if (err)
+			goto out;
+		if (nid == NUMA_NO_NODE && !nr && !cur) {
+			first = nid;
+			nr = 1;
+			break;
+		}
+		if (nid < 0 || nid >= BITS_PER_LONG || nid >= MAX_NUMNODES) {
+			err = -EINVAL;
+			goto out;
+		}
+		if (!(mask & BIT(nid)))
+			nr++;
+		mask |= BIT(nid);
+		if (first == NUMA_NO_NODE || nid < first)
+			first = nid;
+	}
+	if (!nr) {
+		err = -EINVAL;
+		goto out;
+	}
+	scheme->target_nid = first;
+	scheme->target_nids = nr > 1 ? mask : 0;
+out:
+	kfree(str);
 	return err ? err : count;
 }
 
@@ -2697,6 +2745,7 @@ static struct damos *damon_sysfs_mk_scheme(
 			sysfs_scheme->target_nid);
 	if (!scheme)
 		return NULL;
+	scheme->target_nids = sysfs_scheme->target_nids;
 
 	err = damos_sysfs_add_quota_score(sysfs_quotas->goals, &scheme->quota);
 	if (err) {
