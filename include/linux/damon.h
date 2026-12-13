@@ -97,12 +97,16 @@ struct damon_region {
 	unsigned int last_nr_accesses;
 };
 
+#define DAMON_WI_HINT_NR	3
+
 /**
  * struct damon_target - Represents a monitoring target.
  * @pid:		The PID of the virtual address space to monitor.
  * @nr_regions:		Number of monitoring target regions of this target.
  * @regions_list:	Head of the monitoring target regions of this target.
  * @list:		List head for siblings.
+ * @wi_hint:		Interleaving hint for the migrate_{hot,cold}_interleaved
+ *			actions: weights of nodes 1, 2 and 3.  Default 64 0 0.
  *
  * Each monitoring context could have multiple targets.  For example, a context
  * for virtual memory address spaces could have multiple target processes.  The
@@ -114,7 +118,35 @@ struct damon_target {
 	unsigned int nr_regions;
 	struct list_head regions_list;
 	struct list_head list;
+	unsigned int wi_hint[DAMON_WI_HINT_NR];
 };
+
+/*
+ * damon_wi_hint_nid() - Node of a folio under an interleaving hint.
+ * @w:		Weights of node 1 (DRAM), node 2 and node 3 (CXL).
+ * @idx:	Index of the folio: its virtual (vaddr) or physical (paddr)
+ *		address divided by the folio size.
+ *
+ * One period holds w[0] + w[1] + w[2] folios, laid out as
+ * [node 2 | node 1 | node 3].  With w[1] == w[2], changing the CXL share then
+ * moves folios only between node 1 and the CXL nodes, never between nodes 2
+ * and 3.  This is the layout of the NUMA balancing hint of the
+ * autonuma-interleaved branch.
+ */
+static inline int damon_wi_hint_nid(const unsigned int *w, unsigned long idx)
+{
+	unsigned int total = w[0] + w[1] + w[2];
+	unsigned int r;
+
+	if (!total)
+		return 1;
+	r = idx % total;
+	if (r < w[1])
+		return 2;
+	if (r < w[1] + w[0])
+		return 1;
+	return 3;
+}
 
 /**
  * enum damos_action - Represents an action of a Data Access Monitoring-based
@@ -129,6 +161,11 @@ struct damon_target {
  * @DAMOS_LRU_DEPRIO:	Deprioritize the region on its LRU lists.
  * @DAMOS_MIGRATE_HOT:  Migrate the regions prioritizing warmer regions.
  * @DAMOS_MIGRATE_COLD:	Migrate the regions prioritizing colder regions.
+ * @DAMOS_MIGRATE_HOT_INTERLEAVED:	Like @DAMOS_MIGRATE_HOT, but move each
+ *			folio to the node that the target's interleaving hint
+ *			gives it, if that node is allowed by the scheme.
+ * @DAMOS_MIGRATE_COLD_INTERLEAVED:	Like @DAMOS_MIGRATE_COLD, with the
+ *			interleaving hint as in @DAMOS_MIGRATE_HOT_INTERLEAVED.
  * @DAMOS_STAT:		Do nothing but count the stat.
  * @NR_DAMOS_ACTIONS:	Total number of DAMOS actions
  *
@@ -148,6 +185,8 @@ enum damos_action {
 	DAMOS_LRU_DEPRIO,
 	DAMOS_MIGRATE_HOT,
 	DAMOS_MIGRATE_COLD,
+	DAMOS_MIGRATE_HOT_INTERLEAVED,
+	DAMOS_MIGRATE_COLD_INTERLEAVED,
 	DAMOS_STAT,		/* Do nothing but only record the stat */
 	NR_DAMOS_ACTIONS,
 };
@@ -496,6 +535,7 @@ struct damos_migrate_dests {
  * @wmarks:		Watermarks for automated (in)activation of this scheme.
  * @migrate_dests:	Destination nodes if @action is "migrate_{hot,cold}".
  * @target_nid:		Destination node if @action is "migrate_{hot,cold}".
+ * @target_nids:	Bitmask of allowed destination nodes, if more than one.
  * @filters:		Additional set of &struct damos_filter for &action.
  * @ops_filters:	ops layer handling &struct damos_filter objects list.
  * @last_applied:	Last @action applied ops-managing entity.
@@ -519,6 +559,13 @@ struct damos_migrate_dests {
  *
  * @target_nid is used to set the migration target node for migrate_hot or
  * migrate_cold actions, and @migrate_dests is unset.
+ *
+ * If @target_nids is not zero, it is the set of allowed destination nodes
+ * (and @target_nid its lowest node).  migrate_{hot,cold} then leave folios
+ * that already are on one of these nodes, and spread the others over them in
+ * equal shares.  For migrate_{hot,cold}_interleaved, a folio is moved only if
+ * the node that the interleaving hint gives it is allowed: in @target_nids if
+ * set, else equal to @target_nid, or any node if @target_nid is NUMA_NO_NODE.
  *
  * Before applying the &action to a memory region, &struct damon_operations
  * implementation could check pages of the region and skip &action to respect
@@ -563,6 +610,7 @@ struct damos {
 	union {
 		struct {
 			int target_nid;
+			unsigned long target_nids;
 			struct damos_migrate_dests migrate_dests;
 		};
 	};
@@ -1014,5 +1062,21 @@ int damon_set_region_biggest_system_ram_default(struct damon_target *t,
 				unsigned long *start, unsigned long *end);
 
 #endif	/* CONFIG_DAMON */
+
+/* Whether @nid may be the destination of a migration by scheme @s. */
+static inline bool damos_target_nid_allowed(struct damos *s, int nid)
+{
+	if (nid < 0)
+		return false;
+	if (s->target_nids)
+		return nid < BITS_PER_LONG && (s->target_nids & BIT(nid));
+	return s->target_nid == NUMA_NO_NODE || s->target_nid == nid;
+}
+
+static inline bool damos_action_is_interleaved(enum damos_action a)
+{
+	return a == DAMOS_MIGRATE_HOT_INTERLEAVED ||
+		a == DAMOS_MIGRATE_COLD_INTERLEAVED;
+}
 
 #endif	/* _DAMON_H */

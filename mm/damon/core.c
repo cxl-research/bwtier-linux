@@ -411,6 +411,7 @@ struct damos *damon_new_scheme(struct damos_access_pattern *pattern,
 
 	scheme->migrate_dests = (struct damos_migrate_dests){};
 	scheme->target_nid = target_nid;
+	scheme->target_nids = 0;
 
 	return scheme;
 }
@@ -479,6 +480,9 @@ struct damon_target *damon_new_target(void)
 	t->nr_regions = 0;
 	INIT_LIST_HEAD(&t->regions_list);
 	INIT_LIST_HEAD(&t->list);
+	t->wi_hint[0] = 64;
+	t->wi_hint[1] = 0;
+	t->wi_hint[2] = 0;
 
 	return t;
 }
@@ -1079,6 +1083,7 @@ static int damos_commit(struct damos *dst, struct damos *src)
 
 	dst->wmarks = src->wmarks;
 	dst->target_nid = src->target_nid;
+	dst->target_nids = src->target_nids;
 
 	err = damos_commit_dests(dst, src);
 	if (err)
@@ -1176,6 +1181,7 @@ static int damon_commit_target(
 	err = damon_commit_target_regions(dst, src, src_min_sz_region);
 	if (err)
 		return err;
+	memcpy(dst->wi_hint, src->wi_hint, sizeof(dst->wi_hint));
 	if (dst_has_pid)
 		put_pid(dst->pid);
 	if (src_has_pid)
