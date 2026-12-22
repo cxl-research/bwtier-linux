@@ -465,7 +465,7 @@ static int damon_mkold_hugetlb_pud(pte_t *pte, unsigned long hmask,
 	ptl = pud_lock(walk->mm, pud);
 	pude = pudp_get(pud);
 	if (pud_present(pude) && !pud_leaf(pude))
-		pudp_clear_young_notify(walk->vma, addr, pud);
+		pudp_clear_young_notify(walk->vma, addr & PUD_MASK, pud);
 	spin_unlock(ptl);
 	return 0;
 }
@@ -486,7 +486,7 @@ static int damon_mkold_pmd(pmd_t *pmd, unsigned long addr,
 		spin_unlock(ptl);
 		return 0;
 	}
-	pmdp_clear_young_notify(walk->vma, addr, pmd);
+	pmdp_clear_young_notify(walk->vma, addr & PMD_MASK, pmd);
 	spin_unlock(ptl);
 	return 0;
 }
@@ -503,7 +503,7 @@ static int damon_mkold_pud(pud_t *pud, unsigned long addr,
 		spin_unlock(ptl);
 		return 0;
 	}
-	pudp_clear_young_notify(walk->vma, addr, pud);
+	pudp_clear_young_notify(walk->vma, addr & PUD_MASK, pud);
 	spin_unlock(ptl);
 	return 0;
 }
@@ -581,6 +581,19 @@ static void damon_va_prepare_access_checks(struct damon_ctx *ctx)
 		}
 		mmput(mm);
 	}
+}
+
+/*
+ * Accesses of a KVM guest set the accessed bits of the secondary MMU only (EPT),
+ * never those of the entries that DAMON walks.  Check all secondary mappings
+ * under the entry of size @sz that maps @addr, as the preparation cleared them all.
+ */
+static bool damon_secondary_young(struct mm_struct *mm, unsigned long addr,
+		unsigned long sz)
+{
+	unsigned long start = ALIGN_DOWN(addr, sz);
+
+	return mmu_notifier_test_young_range(mm, start, start + sz);
 }
 
 struct damon_young_walk_private {
@@ -712,7 +725,7 @@ static int damon_young_hugetlb_pud(pte_t *pte, unsigned long hmask,
 	ptl = pud_lock(walk->mm, pud);
 	pude = pudp_get(pud);
 	if (pud_present(pude) && !pud_leaf(pude)) {
-		if (pud_young(pude) || mmu_notifier_test_young(walk->mm, addr))
+		if (pud_young(pude) || damon_secondary_young(walk->mm, addr, PUD_SIZE))
 			damon_young_count(priv, addr, end);
 		*priv->folio_sz = PUD_SIZE;
 	}
@@ -737,7 +750,7 @@ static int damon_young_pmd(pmd_t *pmd, unsigned long addr,
 		spin_unlock(ptl);
 		return 0;
 	}
-	if (pmd_young(pmde) || mmu_notifier_test_young(walk->mm, addr))
+	if (pmd_young(pmde) || damon_secondary_young(walk->mm, addr, PMD_SIZE))
 		damon_young_count(priv, addr, next);
 	*priv->folio_sz = PMD_SIZE;
 	spin_unlock(ptl);
@@ -757,7 +770,7 @@ static int damon_young_pud(pud_t *pud, unsigned long addr,
 		spin_unlock(ptl);
 		return 0;
 	}
-	if (pud_young(pude) || mmu_notifier_test_young(walk->mm, addr))
+	if (pud_young(pude) || damon_secondary_young(walk->mm, addr, PUD_SIZE))
 		damon_young_count(priv, addr, next);
 	*priv->folio_sz = PUD_SIZE;
 	spin_unlock(ptl);
