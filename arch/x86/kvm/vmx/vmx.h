@@ -297,6 +297,9 @@ struct vcpu_vmx {
 	struct pt_desc pt_desc;
 	struct lbr_desc lbr_desc;
 
+	/* The guest's MSR_PEBS_LD_LAT_THRESHOLD */
+	u64 pebs_ld_lat_threshold;
+
 	/* ve_info must be page aligned. */
 	struct vmx_ve_information *ve_info;
 };

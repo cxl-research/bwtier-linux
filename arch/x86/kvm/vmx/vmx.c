@@ -135,6 +135,15 @@ module_param(error_on_inconsistent_vmcs_config, bool, 0444);
 static bool __read_mostly dump_invalid_vmcs = 0;
 module_param(dump_invalid_vmcs, bool, 0644);
 
+/*
+ * Expose adaptive PEBS, and with it data addresses and the load latency
+ * threshold MSR, to guests that KVM gives PEBS to.  Off by default: see
+ * vmx_get_perf_capabilities() for what remains broken.  Only for hosts where
+ * every guest is trusted.  Reads N if the CPU or perf cannot support it.
+ */
+static bool __read_mostly guest_adaptive_pebs;
+module_param(guest_adaptive_pebs, bool, 0444);
+
 #define MSR_BITMAP_MODE_X2APIC		1
 #define MSR_BITMAP_MODE_X2APIC_APICV	2
 
@@ -4840,6 +4849,7 @@ void vmx_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
 	vmx->spec_ctrl = 0;
 
 	vmx->msr_ia32_umwait_control = 0;
+	vmx->pebs_ld_lat_threshold = 0;
 
 	vmx->hv_deadline_tsc = -1;
 	kvm_set_cr8(vcpu, 0);
@@ -7197,6 +7207,26 @@ void vmx_cancel_injection(struct kvm_vcpu *vcpu)
 	vmcs_write32(VM_ENTRY_INTR_INFO_FIELD, 0);
 }
 
+/*
+ * The threshold of load latency events is a per-CPU MSR.  Perf writes it from
+ * the attributes of the event that backs the guest's counter, which KVM leaves
+ * at 0, so load the guest's own value for as long as the guest runs.
+ */
+static void atomic_switch_pebs_ld_lat(struct vcpu_vmx *vmx, struct kvm_pmu *pmu)
+{
+	u64 host;
+
+	if (!vmx->pebs_ld_lat_threshold ||
+	    !(pmu->pebs_enable & pmu->global_ctrl)) {
+		clear_atomic_switch_msr(vmx, MSR_PEBS_LD_LAT_THRESHOLD);
+		return;
+	}
+
+	rdmsrq(MSR_PEBS_LD_LAT_THRESHOLD, host);
+	add_atomic_switch_msr(vmx, MSR_PEBS_LD_LAT_THRESHOLD,
+			      vmx->pebs_ld_lat_threshold, host, false);
+}
+
 static void atomic_switch_perf_msrs(struct vcpu_vmx *vmx)
 {
 	int i, nr_msrs;
@@ -7206,6 +7236,9 @@ static void atomic_switch_perf_msrs(struct vcpu_vmx *vmx)
 	pmu->host_cross_mapped_mask = 0;
 	if (pmu->pebs_enable & pmu->global_ctrl)
 		intel_pmu_cross_mapped_check(pmu);
+
+	if (guest_adaptive_pebs)
+		atomic_switch_pebs_ld_lat(vmx, pmu);
 
 	/* Note, nr_msrs may be garbage if perf_guest_get_msrs() returns NULL. */
 	msrs = perf_guest_get_msrs(&nr_msrs, (void *)pmu);
@@ -7913,8 +7946,10 @@ static __init u64 vmx_get_perf_capabilities(void)
 	u64 perf_cap = PERF_CAP_FW_WRITES;
 	u64 host_perf_cap = 0;
 
-	if (!enable_pmu)
+	if (!enable_pmu) {
+		guest_adaptive_pebs = false;
 		return 0;
+	}
 
 	if (boot_cpu_has(X86_FEATURE_PDCM))
 		rdmsrq(MSR_IA32_PERF_CAPABILITIES, host_perf_cap);
@@ -7955,8 +7990,20 @@ static __init u64 vmx_get_perf_capabilities(void)
 		 * 4. Document which PMU events are effectively exposed to the
 		 *    guest via adaptive PEBS, and make adaptive PEBS mutually
 		 *    exclusive with KVM_SET_PMU_EVENT_FILTER if necessary.
+		 *
+		 * guest_adaptive_pebs=1 exposes it nevertheless.  Item 3 is
+		 * covered by treating the LBR bits of MSR_PEBS_DATA_CFG as
+		 * reserved, see intel_pmu_refresh().  Items 1, 2 and 4 stay:
+		 * use PEBS on general purpose counters only, expect adaptive
+		 * records always, and do not rely on PMU event filters.
 		 */
-		perf_cap &= ~PERF_CAP_PEBS_BASELINE;
+		if (!(perf_cap & PERF_CAP_PEBS_BASELINE) ||
+		    (perf_cap & PERF_CAP_PEBS_FORMAT) >> 8 < 4)
+			guest_adaptive_pebs = false;
+		if (!guest_adaptive_pebs)
+			perf_cap &= ~PERF_CAP_PEBS_BASELINE;
+	} else {
+		guest_adaptive_pebs = false;
 	}
 
 	return perf_cap;

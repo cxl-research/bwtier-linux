@@ -52,7 +52,18 @@ static struct x86_pmu_lbr *vcpu_to_lbr_records(struct kvm_vcpu *vcpu)
 	return &to_vmx(vcpu)->lbr_desc.records;
 }
 
+static u64 *vcpu_to_pebs_ld_lat(struct kvm_vcpu *vcpu)
+{
+	if (is_td_vcpu(vcpu))
+		return NULL;
+
+	return &to_vmx(vcpu)->pebs_ld_lat_threshold;
+}
+
 #pragma GCC poison to_vmx
+
+/* Bits 15:0 hold the threshold in core cycles. */
+#define PEBS_LD_LAT_THRESHOLD_MASK	GENMASK_ULL(15, 0)
 
 static void reprogram_fixed_counters(struct kvm_pmu *pmu, u64 data)
 {
@@ -203,6 +214,12 @@ static bool intel_is_valid_msr(struct kvm_vcpu *vcpu, u32 msr)
 		ret = (perf_capabilities & PERF_CAP_PEBS_BASELINE) &&
 			((perf_capabilities & PERF_CAP_PEBS_FORMAT) > 3);
 		break;
+	case MSR_PEBS_LD_LAT_THRESHOLD:
+		perf_capabilities = vcpu_get_perf_capabilities(vcpu);
+		ret = !is_td_vcpu(vcpu) &&
+			(perf_capabilities & PERF_CAP_PEBS_BASELINE) &&
+			((perf_capabilities & PERF_CAP_PEBS_FORMAT) >> 8 > 3);
+		break;
 	default:
 		ret = get_gp_pmc(pmu, msr, MSR_IA32_PERFCTR0) ||
 			get_gp_pmc(pmu, msr, MSR_P6_EVNTSEL0) ||
@@ -342,6 +359,7 @@ static int intel_pmu_get_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 	struct kvm_pmu *pmu = vcpu_to_pmu(vcpu);
 	struct kvm_pmc *pmc;
 	u32 msr = msr_info->index;
+	u64 *ld_lat;
 
 	switch (msr) {
 	case MSR_CORE_PERF_FIXED_CTR_CTRL:
@@ -355,6 +373,13 @@ static int intel_pmu_get_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 		break;
 	case MSR_PEBS_DATA_CFG:
 		msr_info->data = pmu->pebs_data_cfg;
+		break;
+	case MSR_PEBS_LD_LAT_THRESHOLD:
+		ld_lat = vcpu_to_pebs_ld_lat(vcpu);
+		if (!ld_lat)
+			return 1;
+
+		msr_info->data = *ld_lat;
 		break;
 	default:
 		if ((pmc = get_gp_pmc(pmu, msr, MSR_IA32_PERFCTR0)) ||
@@ -387,6 +412,7 @@ static int intel_pmu_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 	u32 msr = msr_info->index;
 	u64 data = msr_info->data;
 	u64 reserved_bits, diff;
+	u64 *ld_lat;
 
 	switch (msr) {
 	case MSR_CORE_PERF_FIXED_CTR_CTRL:
@@ -417,6 +443,13 @@ static int intel_pmu_set_msr(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
 			return 1;
 
 		pmu->pebs_data_cfg = data;
+		break;
+	case MSR_PEBS_LD_LAT_THRESHOLD:
+		ld_lat = vcpu_to_pebs_ld_lat(vcpu);
+		if (!ld_lat || (data & ~PEBS_LD_LAT_THRESHOLD_MASK))
+			return 1;
+
+		*ld_lat = data;
 		break;
 	default:
 		if ((pmc = get_gp_pmc(pmu, msr, MSR_IA32_PERFCTR0)) ||
@@ -592,7 +625,13 @@ static void intel_pmu_refresh(struct kvm_vcpu *vcpu)
 		if (perf_capabilities & PERF_CAP_PEBS_BASELINE) {
 			pmu->pebs_enable_rsvd = counter_rsvd;
 			pmu->reserved_bits &= ~ICL_EVENTSEL_ADAPTIVE;
-			pmu->pebs_data_cfg_rsvd = ~0xff00000full;
+			/*
+			 * No LBR records: the LBR MSRs hold the host's
+			 * branches while the guest runs.
+			 */
+			pmu->pebs_data_cfg_rsvd = ~(PEBS_DATACFG_MEMINFO |
+						    PEBS_DATACFG_GP |
+						    PEBS_DATACFG_XMMS);
 			intel_pmu_enable_fixed_counter_bits(pmu, ICL_FIXED_0_ADAPTIVE);
 		} else {
 			pmu->pebs_enable_rsvd = ~(BIT_ULL(pmu->nr_arch_gp_counters) - 1);
