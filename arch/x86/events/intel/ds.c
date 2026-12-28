@@ -1336,7 +1336,12 @@ void intel_pmu_pebs_enable(struct perf_event *event)
 
 	cpuc->pebs_enabled |= 1ULL << hwc->idx;
 
-	if ((event->hw.flags & PERF_X86_EVENT_PEBS_LDLAT) && (x86_pmu.version < 5))
+	/*
+	 * With adaptive PEBS bits 32 and up enable PEBS on fixed counters.  A
+	 * guest can see adaptive PEBS together with a PMU version below 5.
+	 */
+	if ((event->hw.flags & PERF_X86_EVENT_PEBS_LDLAT) &&
+	    (x86_pmu.version < 5) && !x86_pmu.intel_cap.pebs_baseline)
 		cpuc->pebs_enabled |= 1ULL << (hwc->idx + 32);
 	else if (event->hw.flags & PERF_X86_EVENT_PEBS_ST)
 		cpuc->pebs_enabled |= 1ULL << 63;
@@ -1406,7 +1411,7 @@ void intel_pmu_pebs_disable(struct perf_event *event)
 	cpuc->pebs_enabled &= ~(1ULL << hwc->idx);
 
 	if ((event->hw.flags & PERF_X86_EVENT_PEBS_LDLAT) &&
-	    (x86_pmu.version < 5))
+	    (x86_pmu.version < 5) && !x86_pmu.intel_cap.pebs_baseline)
 		cpuc->pebs_enabled &= ~(1ULL << (hwc->idx + 32));
 	else if (event->hw.flags & PERF_X86_EVENT_PEBS_ST)
 		cpuc->pebs_enabled &= ~(1ULL << 63);
