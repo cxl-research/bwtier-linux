@@ -1237,6 +1237,10 @@ struct memory_failure_stats {
 };
 #endif
 
+#ifdef CONFIG_MMCTL
+extern unsigned long lruvec_lru_size(struct lruvec *lruvec, enum lru_list lru, int zone_idx);
+#endif
+
 /*
  * On NUMA machines, each NUMA node would have a pg_data_t to describe
  * it's memory layout. On UMA machines there is a single pglist_data which
@@ -1384,6 +1388,12 @@ typedef struct pglist_data {
 #endif
 #ifdef CONFIG_MEMORY_FAILURE
 	struct memory_failure_stats mf_stats;
+#endif
+
+#ifdef CONFIG_MMCTL
+	struct cftype *memcg_htmm_file;
+	struct cftype *memcg_demotion_file;
+	struct cftype *memcg_counter_file;
 #endif
 } pg_data_t;
 

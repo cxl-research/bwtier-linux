@@ -67,107 +67,11 @@
 
 #include "internal.h"
 #include "swap.h"
+#include "vmscan.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/vmscan.h>
 
-struct scan_control {
-	/* How many pages shrink_list() should reclaim */
-	unsigned long nr_to_reclaim;
-
-	/*
-	 * Nodemask of nodes allowed by the caller. If NULL, all nodes
-	 * are scanned.
-	 */
-	nodemask_t	*nodemask;
-
-	/*
-	 * The memory cgroup that hit its limit and as a result is the
-	 * primary target of this reclaim invocation.
-	 */
-	struct mem_cgroup *target_mem_cgroup;
-
-	/*
-	 * Scan pressure balancing between anon and file LRUs
-	 */
-	unsigned long	anon_cost;
-	unsigned long	file_cost;
-
-	/* Can active folios be deactivated as part of reclaim? */
-#define DEACTIVATE_ANON 1
-#define DEACTIVATE_FILE 2
-	unsigned int may_deactivate:2;
-	unsigned int force_deactivate:1;
-	unsigned int skipped_deactivate:1;
-
-	/* Writepage batching in laptop mode; RECLAIM_WRITE */
-	unsigned int may_writepage:1;
-
-	/* Can mapped folios be reclaimed? */
-	unsigned int may_unmap:1;
-
-	/* Can folios be swapped as part of reclaim? */
-	unsigned int may_swap:1;
-
-	/* Proactive reclaim invoked by userspace through memory.reclaim */
-	unsigned int proactive:1;
-
-	/*
-	 * Cgroup memory below memory.low is protected as long as we
-	 * don't threaten to OOM. If any cgroup is reclaimed at
-	 * reduced force or passed over entirely due to its memory.low
-	 * setting (memcg_low_skipped), and nothing is reclaimed as a
-	 * result, then go back for one more cycle that reclaims the protected
-	 * memory (memcg_low_reclaim) to avert OOM.
-	 */
-	unsigned int memcg_low_reclaim:1;
-	unsigned int memcg_low_skipped:1;
-
-	unsigned int hibernation_mode:1;
-
-	/* One of the zones is ready for compaction */
-	unsigned int compaction_ready:1;
-
-	/* There is easily reclaimable cold cache in the current node */
-	unsigned int cache_trim_mode:1;
-
-	/* The file folios on the current node are dangerously low */
-	unsigned int file_is_tiny:1;
-
-	/* Always discard instead of demoting to lower tier memory */
-	unsigned int no_demotion:1;
-
-	/* Allocation order */
-	s8 order;
-
-	/* Scan (total_size >> priority) pages at once */
-	s8 priority;
-
-	/* The highest zone to isolate folios for reclaim from */
-	s8 reclaim_idx;
-
-	/* This context's GFP mask */
-	gfp_t gfp_mask;
-
-	/* Incremented by the number of inactive pages that were scanned */
-	unsigned long nr_scanned;
-
-	/* Number of pages freed so far during a call to shrink_zones() */
-	unsigned long nr_reclaimed;
-
-	struct {
-		unsigned int dirty;
-		unsigned int unqueued_dirty;
-		unsigned int congested;
-		unsigned int writeback;
-		unsigned int immediate;
-		unsigned int file_taken;
-		unsigned int taken;
-	} nr;
-
-	/* for recording the reclaimed slab by now */
-	struct reclaim_state reclaim_state;
-};
 
 #ifdef ARCH_HAS_PREFETCHW
 #define prefetchw_prev_lru_folio(_folio, _base, _field)			\
@@ -188,7 +92,7 @@ struct scan_control {
  */
 int vm_swappiness = 60;
 
-static void set_task_reclaim_state(struct task_struct *task,
+void set_task_reclaim_state(struct task_struct *task,
 				   struct reclaim_state *rs)
 {
 	/* Check for an overwrite */
@@ -314,7 +218,7 @@ static int expand_shrinker_info(int new_id)
 	int new_nr_max = new_id + 1;
 	int map_size, defer_size = 0;
 	int old_map_size, old_defer_size = 0;
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 
 	if (!need_expand(new_nr_max))
 		goto out;
@@ -546,8 +450,18 @@ static long add_nr_deferred(long nr, struct shrinker *shrinker,
 
 static bool can_demote(int nid, struct scan_control *sc)
 {
+	struct mem_cgroup *memcg = NULL;
+
+	if (sc)
+		memcg = sc->target_mem_cgroup;
+
+	if (memcg && memcg_can_demote(memcg))
+		goto mmctl_isolate_ctl;
+
 	if (!numa_demotion_enabled)
 		return false;
+
+mmctl_isolate_ctl:
 	if (sc && sc->no_demotion)
 		return false;
 	if (next_demotion_node(nid) == NUMA_NO_NODE)
@@ -605,7 +519,7 @@ unsigned long zone_reclaimable_pages(struct zone *zone)
  * @lru: lru to use
  * @zone_idx: zones to consider (use MAX_NR_ZONES - 1 for the whole LRU list)
  */
-static unsigned long lruvec_lru_size(struct lruvec *lruvec, enum lru_list lru,
+unsigned long lruvec_lru_size(struct lruvec *lruvec, enum lru_list lru,
 				     int zone_idx)
 {
 	unsigned long size = 0;
@@ -1604,6 +1518,7 @@ static unsigned int demote_folio_list(struct list_head *demote_folios,
 	int target_nid = next_demotion_node(pgdat->node_id);
 	unsigned int nr_succeeded;
 	nodemask_t allowed_mask;
+	struct mem_cgroup *demote_memcg;
 
 	struct migration_target_control mtc = {
 		/*
@@ -1625,12 +1540,26 @@ static unsigned int demote_folio_list(struct list_head *demote_folios,
 
 	node_get_allowed_targets(pgdat, &allowed_mask);
 
+	/*
+	 * Capture the source memcg for per-cgroup PGDEMOTE accounting before
+	 * migrate_pages() moves the succeeded folios off @demote_folios. Reclaim
+	 * isolates from a single lruvec, so every folio here shares one memcg, and
+	 * demotion keeps the page's memcg charge (only the node changes), so the
+	 * pointer stays valid across the migration.
+	 */
+	demote_memcg = folio_memcg(list_first_entry(demote_folios,
+						    struct folio, lru));
+
 	/* Demotion ignores all cpuset and mempolicy settings */
 	migrate_pages(demote_folios, alloc_demote_page, NULL,
 		      (unsigned long)&mtc, MIGRATE_ASYNC, MR_DEMOTION,
 		      &nr_succeeded);
 
 	__count_vm_events(PGDEMOTE_KSWAPD + reclaimer_offset(), nr_succeeded);
+	if (demote_memcg)
+		__count_memcg_events(demote_memcg,
+				     PGDEMOTE_KSWAPD + reclaimer_offset(),
+				     nr_succeeded);
 
 	return nr_succeeded;
 }
@@ -2607,7 +2536,7 @@ static unsigned long shrink_inactive_list(unsigned long nr_to_scan,
  * The downside is that we have to touch folio->_refcount against each folio.
  * But we had to alter folio->flags anyway.
  */
-static void shrink_active_list(unsigned long nr_to_scan,
+void shrink_active_list(unsigned long nr_to_scan,
 			       struct lruvec *lruvec,
 			       struct scan_control *sc,
 			       enum lru_list lru)
@@ -3145,7 +3074,7 @@ out:
  * Anonymous LRU management is a waste if there is
  * ultimately no way to reclaim the memory.
  */
-static bool can_age_anon_pages(struct pglist_data *pgdat,
+bool can_age_anon_pages(struct pglist_data *pgdat,
 			       struct scan_control *sc)
 {
 	/* Aging the anon LRU is valuable if swap is present: */
@@ -3421,7 +3350,7 @@ void lru_gen_del_mm(struct mm_struct *mm)
 #ifdef CONFIG_MEMCG
 void lru_gen_migrate_mm(struct mm_struct *mm)
 {
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 	struct task_struct *task = rcu_dereference_protected(mm->owner, true);
 
 	VM_WARN_ON_ONCE(task->mm != mm);
@@ -4540,7 +4469,7 @@ static unsigned long lru_gen_min_ttl __read_mostly;
 
 static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 	unsigned long min_ttl = READ_ONCE(lru_gen_min_ttl);
 
 	VM_WARN_ON_ONCE(!current_is_kswapd());
@@ -5362,7 +5291,7 @@ static void shrink_many(struct pglist_data *pgdat, struct scan_control *sc)
 	int first_bin;
 	struct lruvec *lruvec;
 	struct lru_gen_folio *lrugen;
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 	const struct hlist_nulls_node *pos;
 	unsigned long nr_to_reclaim = get_nr_to_reclaim(sc);
 
@@ -5612,7 +5541,7 @@ static void lru_gen_change_state(bool enabled)
 {
 	static DEFINE_MUTEX(state_mutex);
 
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 
 	cgroup_lock();
 	cpus_read_lock();
@@ -5751,7 +5680,7 @@ static struct attribute_group lru_gen_attr_group = {
 
 static void *lru_gen_seq_start(struct seq_file *m, loff_t *pos)
 {
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 	loff_t nr_to_skip = *pos;
 
 	m->private = kvmalloc(PATH_MAX, GFP_KERNEL);
@@ -6393,7 +6322,7 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 
 	memcg = mem_cgroup_iter(target_memcg, NULL, NULL);
 	do {
@@ -6448,7 +6377,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 	} while ((memcg = mem_cgroup_iter(target_memcg, memcg, NULL)));
 }
 
-static void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
+void shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct reclaim_state *reclaim_state = current->reclaim_state;
 	unsigned long nr_reclaimed, nr_scanned;
@@ -6721,7 +6650,7 @@ static void shrink_zones(struct zonelist *zonelist, struct scan_control *sc)
 	sc->gfp_mask = orig_mask;
 }
 
-static void snapshot_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
+void snapshot_refaults(struct mem_cgroup *target_memcg, pg_data_t *pgdat)
 {
 	struct lruvec *target_lruvec;
 	unsigned long refaults;
@@ -7097,7 +7026,7 @@ unsigned long try_to_free_mem_cgroup_pages(struct mem_cgroup *memcg,
 
 static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 {
-	struct mem_cgroup *memcg;
+	struct mem_cgroup *memcg = NULL;
 	struct lruvec *lruvec;
 
 	if (lru_gen_enabled()) {
@@ -7294,14 +7223,12 @@ update_reclaim_active(pg_data_t *pgdat, int highest_zoneidx, bool active)
 	}
 }
 
-static inline void
-set_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
+void set_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
 {
 	update_reclaim_active(pgdat, highest_zoneidx, true);
 }
 
-static inline void
-clear_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
+void clear_reclaim_active(pg_data_t *pgdat, int highest_zoneidx)
 {
 	update_reclaim_active(pgdat, highest_zoneidx, false);
 }

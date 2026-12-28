@@ -56,6 +56,8 @@
 #include "stats.h"
 #include "autogroup.h"
 
+#include <linux/memcontrol.h>
+
 /*
  * Targeted preemption latency for CPU-bound tasks:
  *
@@ -1565,6 +1567,82 @@ static void numa_promotion_adjust_threshold(struct pglist_data *pgdat,
 	}
 }
 
+/*
+ * MMCTL: only ZONE_NORMAL is checked. The free space of the cgroup under its
+ * node limit is compared with the zone watermarks, scaled to that limit.
+ */
+static bool memcg_free_space_enough(struct pglist_data *pgdat,
+					struct mem_cgroup *memcg, unsigned long max_nr_pages)
+{
+	unsigned long enough_wmark;
+	struct zone *normal;
+	unsigned long used_nr_pages = 0, free_nr_pages;
+	bool result;
+
+	enough_wmark = max(1UL * 1024 * 1024 * 1024 >> PAGE_SHIFT,
+			   pgdat->node_present_pages >> 4);
+
+	used_nr_pages = memcg_get_node_usedpages(memcg, pgdat);
+
+	if(used_nr_pages > max_nr_pages)
+		return false;
+
+	free_nr_pages = max_nr_pages - used_nr_pages;
+	normal = &pgdat->node_zones[ZONE_NORMAL];
+
+	result = _memcg_watermark_ok(normal, 0, wmark_pages(normal, WMARK_PROMO)
+				+ enough_wmark, ZONE_MOVABLE, free_nr_pages, max_nr_pages);
+
+	return result;
+}
+
+static void numa_cgroup_promotion_adjust_threshold(struct mem_cgroup_per_node *pn,
+					    unsigned long rate_limit,
+					    unsigned int ref_th)
+{
+	unsigned int now, start, th_period, unit_th, th;
+	unsigned long nr_cand, ref_cand, diff_cand;
+	struct memcg_migration_ctl *mig = &pn->mig;
+
+	now = jiffies_to_msecs(jiffies);
+	th_period = sysctl_numa_balancing_scan_period_max;
+	start = mig->nbp_th_start;
+	if (now - start > th_period &&
+	    cmpxchg(&mig->nbp_th_start, start, now) == start) {
+		ref_cand = rate_limit *
+			sysctl_numa_balancing_scan_period_max / MSEC_PER_SEC;
+		nr_cand = cgroup_node_page_state_get(pn, CGROUP_PGPROMOTE_CANDIDATE);
+		diff_cand = nr_cand - mig->nbp_th_nr_cand;
+		unit_th = ref_th * 2 / NUMA_MIGRATION_ADJUST_STEPS;
+		th = mig->nbp_threshold ? : ref_th;
+		if (diff_cand > ref_cand * 11 / 10)
+			th = max(th - unit_th, unit_th);
+		else if (diff_cand < ref_cand * 9 / 10)
+			th = min(th + unit_th, ref_th * 2);
+		WRITE_ONCE(mig->nbp_th_nr_cand, nr_cand);
+		mig->nbp_threshold = th;
+	}
+}
+
+static bool numa_cgroup_promotion_rate_limit(struct mem_cgroup_per_node *pn,
+				      unsigned long rate_limit, int nr)
+{
+	unsigned long nr_cand;
+	unsigned int now, start;
+	struct memcg_migration_ctl *mig = &pn->mig;
+
+	now = jiffies_to_msecs(jiffies);
+	cgroup_node_page_state_add(pn, CGROUP_PGPROMOTE_CANDIDATE, nr);
+	nr_cand = cgroup_node_page_state_get(pn, CGROUP_PGPROMOTE_CANDIDATE);
+	start = mig->nbp_rl_start;
+	if (now - start > MSEC_PER_SEC &&
+	    cmpxchg(&mig->nbp_rl_start, start, now) == start)
+		WRITE_ONCE(mig->nbp_rl_nr_cand, nr_cand);
+	if (nr_cand - mig->nbp_rl_nr_cand >= rate_limit)
+		return true;
+	return false;
+}
+
 bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 				int src_nid, int dst_cpu)
 {
@@ -1572,6 +1650,68 @@ bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 	int dst_nid = cpu_to_node(dst_cpu);
 	int last_cpupid, this_cpupid;
 
+	struct mem_cgroup *memcg;
+	bool mmctl_enable = false;
+	bool ret = false;
+	unsigned long max_nr_pages;
+
+	memcg = get_mem_cgroup_from_mm(p->mm);
+	if(memcg && memcg->mmctl_enabled)
+		mmctl_enable = true;
+
+	pr_debug("mmctl: should_numa_migrate src_nid=%d dst_nid=%d mmctl_enable=%d\n",
+		 src_nid, dst_nid, mmctl_enable);
+
+	if(mmctl_enable){
+		max_nr_pages = READ_ONCE(memcg->nodeinfo[dst_nid]->max_nr_base_pages);
+		pr_debug("mmctl: max_nr_pages=%lu for dst_nid=%d\n", max_nr_pages, dst_nid);
+		if(max_nr_pages == ULONG_MAX)
+			goto without_limit;
+	}
+
+	/*
+	 * Per-cgroup migration control: the upstream hot-page threshold and
+	 * promotion rate limit, kept per cgroup instead of per node.
+	 */
+	if(mmctl_enable && sysctl_numa_balancing_mode & NUMA_BALANCING_MEMORY_TIERING &&
+	    !node_is_toptier(src_nid)){
+		struct pglist_data *pgdat;
+		unsigned long rate_limit;
+		unsigned int latency, th, def_th;
+
+		/*Get the target node cgroup migration policy*/
+		struct mem_cgroup_per_node* pn = memcg->nodeinfo[dst_nid];
+		struct memcg_migration_ctl *mig = &pn->mig;
+
+		pgdat = NODE_DATA(dst_nid);
+		if (memcg_free_space_enough(pgdat, memcg, max_nr_pages)) {
+			/* workload changed, reset hot threshold */
+			pr_debug("mmctl: free space enough, allowing migration\n");
+			mig->nbp_threshold = 0;
+			ret = true; goto out;
+		}
+		pr_debug("mmctl: free space NOT enough, checking threshold\n");
+
+		def_th = sysctl_numa_balancing_hot_threshold;
+		rate_limit = sysctl_numa_balancing_promote_rate_limit << \
+			(20 - PAGE_SHIFT);
+		numa_cgroup_promotion_adjust_threshold(pn, rate_limit, def_th);
+
+		th = mig->nbp_threshold ? : def_th;
+		latency = numa_hint_fault_latency(page);
+		pr_debug("mmctl: latency=%u th=%u def_th=%u\n", latency, th, def_th);
+		if (latency >= th) {
+			pr_debug("mmctl: latency too high, rejecting migration\n");
+			ret = false; goto out;
+		}
+
+		pr_debug("mmctl: checking rate limit\n");
+		ret = !numa_cgroup_promotion_rate_limit(pn, rate_limit,
+						  thp_nr_pages(page));
+		goto out;
+	}
+
+without_limit:
 	/*
 	 * The pages in slow memory node should be migrated according
 	 * to hot/cold instead of private/shared.
@@ -1586,7 +1726,8 @@ bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 		if (pgdat_free_space_enough(pgdat)) {
 			/* workload changed, reset hot threshold */
 			pgdat->nbp_threshold = 0;
-			return true;
+			ret = true;
+			goto out;
 		}
 
 		def_th = sysctl_numa_balancing_hot_threshold;
@@ -1596,19 +1737,24 @@ bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 
 		th = pgdat->nbp_threshold ? : def_th;
 		latency = numa_hint_fault_latency(page);
-		if (latency >= th)
-			return false;
+		if (latency >= th) {
+			ret = false;
+			goto out;
+		}
 
-		return !numa_promotion_rate_limit(pgdat, rate_limit,
+		ret = !numa_promotion_rate_limit(pgdat, rate_limit,
 						  thp_nr_pages(page));
+		goto out;
 	}
 
 	this_cpupid = cpu_pid_to_cpupid(dst_cpu, current->pid);
 	last_cpupid = page_cpupid_xchg_last(page, this_cpupid);
 
 	if (!(sysctl_numa_balancing_mode & NUMA_BALANCING_MEMORY_TIERING) &&
-	    !node_is_toptier(src_nid) && !cpupid_valid(last_cpupid))
-		return false;
+	    !node_is_toptier(src_nid) && !cpupid_valid(last_cpupid)) {
+		ret = false;
+		goto out;
+	}
 
 	/*
 	 * Allow first faults or private faults to migrate immediately early in
@@ -1617,8 +1763,10 @@ bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 	 * executed below.
 	 */
 	if ((p->numa_preferred_nid == NUMA_NO_NODE || p->numa_scan_seq <= 4) &&
-	    (cpupid_pid_unset(last_cpupid) || cpupid_match_pid(p, last_cpupid)))
-		return true;
+	    (cpupid_pid_unset(last_cpupid) || cpupid_match_pid(p, last_cpupid))) {
+		ret = true;
+		goto out;
+	}
 
 	/*
 	 * Multi-stage node selection is used in conjunction with a periodic
@@ -1638,24 +1786,32 @@ bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 	 * act on an unlikely task<->page relation.
 	 */
 	if (!cpupid_pid_unset(last_cpupid) &&
-				cpupid_to_nid(last_cpupid) != dst_nid)
-		return false;
+				cpupid_to_nid(last_cpupid) != dst_nid) {
+		ret = false;
+		goto out;
+	}
 
 	/* Always allow migrate on private faults */
-	if (cpupid_match_pid(p, last_cpupid))
-		return true;
+	if (cpupid_match_pid(p, last_cpupid)) {
+		ret = true;
+		goto out;
+	}
 
 	/* A shared fault, but p->numa_group has not been set up yet. */
-	if (!ng)
-		return true;
+	if (!ng) {
+		ret = true;
+		goto out;
+	}
 
 	/*
 	 * Destination node is much more heavily used than the source
 	 * node? Allow migration.
 	 */
 	if (group_faults_cpu(ng, dst_nid) > group_faults_cpu(ng, src_nid) *
-					ACTIVE_NODE_FRACTION)
-		return true;
+					ACTIVE_NODE_FRACTION) {
+		ret = true;
+		goto out;
+	}
 
 	/*
 	 * Distribute memory according to CPU & memory use on each node,
@@ -1665,8 +1821,14 @@ bool should_numa_migrate_memory(struct task_struct *p, struct page * page,
 	 * --------------- * - > ---------------
 	 * faults_mem(dst)   4   faults_mem(src)
 	 */
-	return group_faults_cpu(ng, dst_nid) * group_faults(p, src_nid) * 3 >
+	ret = group_faults_cpu(ng, dst_nid) * group_faults(p, src_nid) * 3 >
 	       group_faults_cpu(ng, src_nid) * group_faults(p, dst_nid) * 4;
+	goto out;
+
+out:
+	if (memcg)
+		css_put(&memcg->css);
+	return ret;
 }
 
 /*
@@ -10934,6 +11096,7 @@ out_one_pinned:
 out:
 	return ld_moved;
 }
+
 
 static inline unsigned long
 get_sd_balance_interval(struct sched_domain *sd, int cpu_busy)

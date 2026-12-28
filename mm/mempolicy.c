@@ -71,6 +71,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/mempolicy.h>
+#include <linux/memory-tiers.h>
 #include <linux/pagewalk.h>
 #include <linux/highmem.h>
 #include <linux/hugetlb.h>
@@ -2140,6 +2141,65 @@ static struct page *alloc_pages_preferred_many(gfp_t gfp, unsigned int order,
 	return page;
 }
 
+#ifdef CONFIG_MMCTL
+/*
+ * The node for a new page of a task whose memory cgroup has per-node limits
+ * (memory.max_at_node<N>). Let nid be the node of the faulting CPU, or the
+ * first node of an MPOL_PREFERRED policy. Below its limit on nid the page
+ * comes from nid; at the limit it comes from the next lower tier of nid,
+ * unless that node is at its limit too. Returns NUMA_NO_NODE when the
+ * memory policy decides: no limits, no limit on nid, no lower tier, or
+ * both nodes at their limits.
+ *
+ * The memcg of current is read under RCU and pinned with css_tryget(), so
+ * a concurrent move of the task to another cgroup cannot free it here.
+ */
+static int mmctl_alloc_node(struct mempolicy *pol, int node, int order)
+{
+	struct mem_cgroup *memcg;
+	unsigned long max_nr_pages;
+	int nid = pol->mode == MPOL_PREFERRED ? first_node(pol->nodes) : node;
+	unsigned int nr_pages = 1U << order;
+	int ret = NUMA_NO_NODE;
+
+	rcu_read_lock();
+	memcg = mem_cgroup_from_task(current);
+	if (memcg && !css_tryget(&memcg->css))
+		memcg = NULL;
+	rcu_read_unlock();
+	if (!memcg)
+		return NUMA_NO_NODE;
+
+	if (!memcg_nodectl_status(memcg))
+		goto out;
+
+	max_nr_pages = memcg_get_node_limit(memcg, nid);
+	if (max_nr_pages == ULONG_MAX)
+		goto out;
+
+	if (max_nr_pages <= memcg_get_node_usedpages(memcg, NODE_DATA(nid)) + nr_pages) {
+		int fallback_nid = next_demotion_node(nid);
+		unsigned long fallback_limit;
+
+		/* No demotion target: the memory policy decides. */
+		if (fallback_nid == NUMA_NO_NODE)
+			goto out;
+
+		/* Fallback node also at limit: the memory policy decides. */
+		fallback_limit = memcg_get_node_limit(memcg, fallback_nid);
+		if (fallback_limit != ULONG_MAX &&
+		    fallback_limit <= memcg_get_node_usedpages(memcg, NODE_DATA(fallback_nid)) +
+				      nr_pages)
+			goto out;
+		nid = fallback_nid;
+	}
+	ret = nid;
+out:
+	css_put(&memcg->css);
+	return ret;
+}
+#endif
+
 /**
  * vma_alloc_folio - Allocate a folio for a VMA.
  * @gfp: GFP flags.
@@ -2179,6 +2239,18 @@ struct folio *vma_alloc_folio(gfp_t gfp, int order, struct vm_area_struct *vma,
 		folio = (struct folio *)page;
 		goto out;
 	}
+
+#ifdef CONFIG_MMCTL /* alloc_pages_vma() */
+	if (vma && vma->vm_mm) {
+		int nid = mmctl_alloc_node(pol, node, order);
+
+		if (nid != NUMA_NO_NODE) {
+			mpol_cond_put(pol);
+			folio = __folio_alloc_node(gfp | __GFP_THISNODE, order, nid);
+			goto out;
+		}
+	}
+#endif
 
 	if (pol->mode == MPOL_PREFERRED_MANY) {
 		struct page *page;

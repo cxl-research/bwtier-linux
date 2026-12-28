@@ -2093,6 +2093,85 @@ static int do_move_pages_to_node(struct mm_struct *mm,
 	return err;
 }
 
+#ifdef CONFIG_MMCTL
+
+/*
+ * Returns true if this is a safe migration target node for misplaced NUMA
+ * pages. Currently it only checks the watermarks which is crude.
+ */
+static bool migrate_balanced_pgdat(struct pglist_data *pgdat,
+				   unsigned long nr_migrate_pages)
+{
+	int z;
+
+	for (z = pgdat->nr_zones - 1; z >= 0; z--) {
+		struct zone *zone = pgdat->node_zones + z;
+
+		if (!managed_zone(zone))
+			continue;
+
+		/* Avoid waking kswapd by allocating pages_to_migrate pages. */
+		if (!zone_watermark_ok(zone, 0,
+				       high_wmark_pages(zone) +
+				       nr_migrate_pages,
+				       ZONE_MOVABLE, 0))
+			continue;
+		return true;
+	}
+	return false;
+}
+
+static bool cgroup_migrate_balanced_pgdat(struct pglist_data *pgdat,
+				   unsigned long nr_migrate_pages, struct mem_cgroup *memcg, int node)
+{
+	struct zone *normal = &pgdat->node_zones[ZONE_NORMAL];
+	unsigned long max_nr_pages, used_nr_pages, free_nr_pages;
+	max_nr_pages = memcg_get_node_limit(memcg, node);
+	used_nr_pages = memcg_get_node_usedpages(memcg, pgdat);
+
+	if (max_nr_pages == ULONG_MAX)
+		return true;
+
+	if (used_nr_pages > max_nr_pages)
+		free_nr_pages = 0;
+	else
+		free_nr_pages = max_nr_pages - used_nr_pages;
+
+	return _memcg_watermark_ok(normal, 0,
+				       high_wmark_pages(normal) +
+				       nr_migrate_pages,
+				       ZONE_MOVABLE, free_nr_pages, max_nr_pages);
+}
+
+/*
+ * The node limit check of move_pages(2). nr_migrate_pages counts the page
+ * to move and the pages queued earlier in the same call, which are not on
+ * this node until the queue migrates. They are subtracted from the free
+ * space under the limit before the scaling to the zone size, so that the
+ * count needs its real room under the limit. The NUMA balancing check above
+ * keeps its own order.
+ */
+static bool cgroup_move_pages_room_ok(struct pglist_data *pgdat,
+				unsigned long nr_migrate_pages, struct mem_cgroup *memcg, int node)
+{
+	struct zone *normal = &pgdat->node_zones[ZONE_NORMAL];
+	unsigned long max_nr_pages, used_nr_pages, free_nr_pages;
+
+	max_nr_pages = memcg_get_node_limit(memcg, node);
+	if (max_nr_pages == ULONG_MAX)
+		return true;
+
+	used_nr_pages = memcg_get_node_usedpages(memcg, pgdat);
+	if (used_nr_pages + nr_migrate_pages >= max_nr_pages)
+		return false;
+	free_nr_pages = max_nr_pages - used_nr_pages - nr_migrate_pages;
+
+	return _memcg_watermark_ok(normal, 0, high_wmark_pages(normal),
+				       ZONE_MOVABLE, free_nr_pages, max_nr_pages);
+}
+
+#endif
+
 /*
  * Resolves the given address to a struct page, isolates it from the LRU and
  * puts it to the given pagelist.
@@ -2101,10 +2180,16 @@ static int do_move_pages_to_node(struct mm_struct *mm,
  *     0 - when it doesn't have to be migrated because it is already on the
  *         target node
  *     1 - when it has been queued
+ *
+ * *nr_queued counts the pages queued for @node since the queue last
+ * migrated. The per-cgroup node limit check adds them to this page,
+ * and a successful isolation adds this page to them.
  */
 static int add_page_for_migration(struct mm_struct *mm, unsigned long addr,
-		int node, struct list_head *pagelist, bool migrate_all)
+		int node, struct list_head *pagelist, bool migrate_all,
+		unsigned long *nr_queued)
 {
+	pg_data_t *pgdat = NODE_DATA(node);
 	struct vm_area_struct *vma;
 	struct page *page;
 	int err;
@@ -2144,9 +2229,30 @@ static int add_page_for_migration(struct mm_struct *mm, unsigned long addr,
 			err = isolated ? 1 : -EBUSY;
 		}
 	} else {
-		struct page *head;
+		struct page *head = compound_head(page);
+		int nr_pages = thp_nr_pages(head);
+		int order = compound_order(head);
+		struct mem_cgroup *memcg = get_mem_cgroup_from_mm(vma->vm_mm);
+		struct mem_cgroup_per_node *pn = NULL;
+		bool mmctl_enable = memcg_nodectl_status(memcg);
 
-		head = compound_head(page);
+		if (mmctl_enable && !cgroup_move_pages_room_ok(pgdat,
+				*nr_queued + nr_pages, memcg, node)) {
+			struct zone *normal = &pgdat->node_zones[ZONE_NORMAL];
+			pn = memcg->nodeinfo[node];
+
+			pr_debug("[move_pages] waking up kdemotiond, fast tier is in high mark\n");
+
+			wakeup_kdemotiond(pn, normal, 0, order);
+			err = -ENOMEM;
+			if (memcg)
+				css_put(&memcg->css);
+			goto out_putpage;
+		}
+
+		if (memcg)
+			css_put(&memcg->css);
+
 		isolated = isolate_lru_page(head);
 		if (!isolated) {
 			err = -EBUSY;
@@ -2158,6 +2264,7 @@ static int add_page_for_migration(struct mm_struct *mm, unsigned long addr,
 		mod_node_page_state(page_pgdat(head),
 			NR_ISOLATED_ANON + page_is_file_lru(head),
 			thp_nr_pages(head));
+		*nr_queued += nr_pages;
 	}
 out_putpage:
 	/*
@@ -2211,6 +2318,8 @@ static int do_pages_move(struct mm_struct *mm, nodemask_t task_nodes,
 	LIST_HEAD(pagelist);
 	int start, i;
 	int err = 0, err1;
+	/* Pages queued for current_node since the queue last migrated. */
+	unsigned long nr_queued = 0;
 
 	lru_cache_disable();
 
@@ -2239,6 +2348,7 @@ static int do_pages_move(struct mm_struct *mm, nodemask_t task_nodes,
 		if (current_node == NUMA_NO_NODE) {
 			current_node = node;
 			start = i;
+			nr_queued = 0;
 		} else if (node != current_node) {
 			err = move_pages_and_store_status(mm, current_node,
 					&pagelist, status, start, i, nr_pages);
@@ -2246,6 +2356,7 @@ static int do_pages_move(struct mm_struct *mm, nodemask_t task_nodes,
 				goto out;
 			start = i;
 			current_node = node;
+			nr_queued = 0;
 		}
 
 		/*
@@ -2253,7 +2364,7 @@ static int do_pages_move(struct mm_struct *mm, nodemask_t task_nodes,
 		 * report them via status
 		 */
 		err = add_page_for_migration(mm, addr, current_node,
-				&pagelist, flags & MPOL_MF_MOVE_ALL);
+				&pagelist, flags & MPOL_MF_MOVE_ALL, &nr_queued);
 
 		if (err > 0) {
 			/* The page is successfully queued for migration */
@@ -2485,31 +2596,6 @@ SYSCALL_DEFINE6(move_pages, pid_t, pid, unsigned long, nr_pages,
 }
 
 #ifdef CONFIG_NUMA_BALANCING
-/*
- * Returns true if this is a safe migration target node for misplaced NUMA
- * pages. Currently it only checks the watermarks which is crude.
- */
-static bool migrate_balanced_pgdat(struct pglist_data *pgdat,
-				   unsigned long nr_migrate_pages)
-{
-	int z;
-
-	for (z = pgdat->nr_zones - 1; z >= 0; z--) {
-		struct zone *zone = pgdat->node_zones + z;
-
-		if (!managed_zone(zone))
-			continue;
-
-		/* Avoid waking kswapd by allocating pages_to_migrate pages. */
-		if (!zone_watermark_ok(zone, 0,
-				       high_wmark_pages(zone) +
-				       nr_migrate_pages,
-				       ZONE_MOVABLE, 0))
-			continue;
-		return true;
-	}
-	return false;
-}
 
 static struct page *alloc_misplaced_dst_page(struct page *page,
 					   unsigned long data)
@@ -2531,10 +2617,12 @@ static struct page *alloc_misplaced_dst_page(struct page *page,
 	return &new->page;
 }
 
-static int numamigrate_isolate_page(pg_data_t *pgdat, struct page *page)
+static int numamigrate_isolate_page(pg_data_t *pgdat, struct page *page, struct mem_cgroup *memcg, int node)
 {
 	int nr_pages = thp_nr_pages(page);
 	int order = compound_order(page);
+	bool mmctl_enable = memcg_nodectl_status(memcg);
+	struct mem_cgroup_per_node *pn = NULL;
 
 	VM_BUG_ON_PAGE(order && !PageTransHuge(page), page);
 
@@ -2556,6 +2644,21 @@ static int numamigrate_isolate_page(pg_data_t *pgdat, struct page *page)
 		return 0;
 	}
 
+	pr_debug("[numamigrate_isolate] mmctl_enable=%d, node=%d, nr_pages=%d\n",
+	         mmctl_enable, node, nr_pages);
+
+	if (mmctl_enable && !cgroup_migrate_balanced_pgdat(pgdat, nr_pages, memcg, node)) {
+		struct zone *normal = &pgdat->node_zones[ZONE_NORMAL];
+		pn = memcg->nodeinfo[node];
+
+		if (!(sysctl_numa_balancing_mode & NUMA_BALANCING_MEMORY_TIERING))
+			return 0;
+
+		pr_debug("[numamigrate_isolate] waking up kdemotiond, fast tier is in high mark\n");
+		wakeup_kdemotiond(pn, normal, 0, order);
+		return 0;
+	}
+
 	if (!isolate_lru_page(page))
 		return 0;
 
@@ -2567,6 +2670,11 @@ static int numamigrate_isolate_page(pg_data_t *pgdat, struct page *page)
 	 * caller's reference can be safely dropped without the page
 	 * disappearing underneath us during migration.
 	 */
+	/*
+	 * NOTE: Do NOT css_put(memcg) here - the caller
+	 * migrate_misplaced_page() handles the memcg ref
+	 * consistently for both success and failure paths.
+	 */
 	put_page(page);
 	return 1;
 }
@@ -2575,6 +2683,7 @@ static int numamigrate_isolate_page(pg_data_t *pgdat, struct page *page)
  * Attempt to migrate a misplaced page to the specified destination
  * node. Caller is expected to have an elevated reference count on
  * the page that will be dropped by this function before returning.
+ * With CONFIG_MMCTL, the node limits of the page's memory cgroup also apply.
  */
 int migrate_misplaced_page(struct page *page, struct vm_area_struct *vma,
 			   int node)
@@ -2585,6 +2694,9 @@ int migrate_misplaced_page(struct page *page, struct vm_area_struct *vma,
 	unsigned int nr_succeeded;
 	LIST_HEAD(migratepages);
 	int nr_pages = thp_nr_pages(page);
+
+	struct mem_cgroup *memcg;
+	memcg = get_mem_cgroup_from_mm(vma->vm_mm);
 
 	/*
 	 * Don't migrate file pages that are mapped in multiple processes
@@ -2601,7 +2713,7 @@ int migrate_misplaced_page(struct page *page, struct vm_area_struct *vma,
 	if (page_is_file_lru(page) && PageDirty(page))
 		goto out;
 
-	isolated = numamigrate_isolate_page(pgdat, page);
+	isolated = numamigrate_isolate_page(pgdat, page, memcg, node);
 	if (!isolated)
 		goto out;
 
@@ -2620,14 +2732,23 @@ int migrate_misplaced_page(struct page *page, struct vm_area_struct *vma,
 	}
 	if (nr_succeeded) {
 		count_vm_numa_events(NUMA_PAGE_MIGRATE, nr_succeeded);
-		if (!node_is_toptier(page_to_nid(page)) && node_is_toptier(node))
+		if (!node_is_toptier(page_to_nid(page)) &&
+		    node_is_toptier(node)) {
 			mod_node_page_state(pgdat, PGPROMOTE_SUCCESS,
 					    nr_succeeded);
+			if (memcg_nodectl_status(memcg))
+				atomic_long_add(nr_succeeded,
+						&memcg->promotion_counter);
+		}
 	}
 	BUG_ON(!list_empty(&migratepages));
+	if (memcg)
+		css_put(&memcg->css);
 	return isolated;
 
 out:
+	if (memcg)
+		css_put(&memcg->css);
 	put_page(page);
 	return 0;
 }

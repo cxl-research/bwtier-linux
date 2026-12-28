@@ -115,6 +115,31 @@ struct lruvec_stats {
 	long state_pending[NR_VM_NODE_STAT_ITEMS];
 };
 
+#ifdef CONFIG_MMCTL
+struct memcg_migration_ctl {
+	/* start time in ms of current promote rate limit period */
+	unsigned int nbp_rl_start;
+	/* number of promote candidate pages at start time of current rate limit period */
+	unsigned long nbp_rl_nr_cand;
+	/* promote threshold in ms */
+	unsigned int nbp_threshold;
+	/* start time in ms of current promote threshold adjustment period */
+	unsigned int nbp_th_start;
+	/*
+	 * number of promote candidate pages at start time of current promote
+	 * threshold adjustment period
+	 */
+	unsigned long nbp_th_nr_cand;
+};
+#endif
+
+#define NR_CGROUP_NODE_STAT 2
+
+enum cgroup_node_stat_item {
+	CGROUP_PGPROMOTE_SUCCESS,		/* promote successfully */
+	CGROUP_PGPROMOTE_CANDIDATE	/* candidate pages to promote */
+};
+
 /*
  * per-node information in memory controller.
  */
@@ -125,6 +150,18 @@ struct mem_cgroup_per_node {
 	struct lruvec_stats			lruvec_stats;
 
 	unsigned long		lru_zone_size[MAX_NR_ZONES][NR_LRU_LISTS];
+
+#ifdef CONFIG_MMCTL /* struct mem_cgroup_per_node */
+	int nid;
+	unsigned long		max_nr_base_pages; /* Set by "max_at_node" param */
+	atomic_long_t		nr_node_pages;	   /* Live count of charged pages on this node */
+	struct memcg_migration_ctl mig;
+	atomic_long_t vm_stat[NR_CGROUP_NODE_STAT];
+	struct task_struct *kdemotiond;
+	struct mutex kdemotiond_lock;
+	int kdemotiond_order;
+	wait_queue_head_t kdemotiond_wait;
+#endif
 
 	struct mem_cgroup_reclaim_iter	iter;
 
@@ -137,6 +174,33 @@ struct mem_cgroup_per_node {
 	struct mem_cgroup	*memcg;		/* Back pointer, we cannot */
 						/* use container_of	   */
 };
+
+#ifdef CONFIG_MMCTL
+static inline void memcg_kdemotiond_lock(struct mem_cgroup_per_node *node)
+{
+	mutex_lock(&node->kdemotiond_lock);
+}
+
+static inline void memcg_kdemotiond_unlock(struct mem_cgroup_per_node *node)
+{
+	mutex_unlock(&node->kdemotiond_lock);
+}
+
+static inline void memcg_kdemotiond_lock_init(struct mem_cgroup_per_node *node)
+{
+	mutex_init(&node->kdemotiond_lock);
+}
+#else
+static inline void memcg_kdemotiond_lock(struct mem_cgroup_per_node *node) {}
+static inline void memcg_kdemotiond_unlock(struct mem_cgroup_per_node *node) {}
+static inline void memcg_kdemotiond_lock_init(struct mem_cgroup_per_node *node) {}
+#endif
+
+unsigned long cgroup_node_page_state_get(struct mem_cgroup_per_node *pn,
+				    enum cgroup_node_stat_item item);
+void cgroup_node_page_state_add(struct mem_cgroup_per_node *pn,
+					enum cgroup_node_stat_item item, long delta);
+
 
 struct mem_cgroup_threshold {
 	struct eventfd_ctx *eventfd;
@@ -325,8 +389,21 @@ struct mem_cgroup {
 	struct lru_gen_mm_list mm_list;
 #endif
 
+#ifdef CONFIG_MMCTL /* struct mem_cgroup */
+	/*
+	 * Serializes the writers of mmctl_enabled, demotion_enabled and the
+	 * per-node limits, and their starts and stops of kdemotiond.
+	 */
+	struct mutex mmctl_lock;
+	bool mmctl_enabled;
+	bool demotion_enabled;
+	unsigned long max_nr_dram_pages; /* the maximum number of pages */
+	atomic_long_t promotion_counter;
+#endif
+
 	struct mem_cgroup_per_node *nodeinfo[];
 };
+
 
 /*
  * size of first charge trial.
@@ -1909,6 +1986,28 @@ static inline void obj_cgroup_uncharge_zswap(struct obj_cgroup *objcg,
 					     size_t size)
 {
 }
+#endif
+
+#ifdef CONFIG_MMCTL
+static inline bool memcg_nodectl_status(struct mem_cgroup *memcg)
+{
+	return memcg && memcg->mmctl_enabled;
+}
+
+static inline unsigned long memcg_get_node_limit(struct mem_cgroup *memcg,
+					int dst_nid)
+{
+	return READ_ONCE(memcg->nodeinfo[dst_nid]->max_nr_base_pages);
+}
+
+unsigned long memcg_get_node_usedpages(struct mem_cgroup *memcg, pg_data_t *pgdat);
+bool memcg_watermark_ok(pg_data_t *pgdat, struct mem_cgroup *memcg, unsigned int order,
+					unsigned long mark, int highest_zoneidx);
+bool _memcg_watermark_ok(struct zone *z, unsigned int order, unsigned long mark,
+					int highest_zoneidx, unsigned long free_nr_pages, unsigned long max_nr_pages);
+void wakeup_kdemotiond(struct mem_cgroup_per_node *pn, struct zone *zone, gfp_t gfp_flags, int order);
+bool memcg_can_demote(struct mem_cgroup *memcg);
+
 #endif
 
 #endif /* _LINUX_MEMCONTROL_H */
