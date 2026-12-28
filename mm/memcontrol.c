@@ -8653,6 +8653,13 @@ static ssize_t memcg_per_node_max_write(struct kernfs_open_file *of,
 		   memcg->demotion_enabled && !pn->kdemotiond) {
 		err = kdemotiond_run(memcg, nid);
 	}
+
+	/*
+	 * A balanced thread sleeps without a timeout until a promotion is
+	 * refused. Wake it, so that it demotes down to a lowered limit.
+	 */
+	if (pn->kdemotiond)
+		wake_up_interruptible(&pn->kdemotiond_wait);
 	mutex_unlock(&memcg->mmctl_lock);
 
 	return err ? err : nbytes;
