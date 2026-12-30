@@ -23,6 +23,15 @@
 #include "lapic.h"
 #include "pmu.h"
 
+/* Restart guest PEBS counters whose overflow is due so that it comes at once. */
+static bool __read_mostly pebs_restart;
+module_param(pebs_restart, bool, 0644);
+MODULE_PARM_DESC(pebs_restart, "Keep guest PEBS counters sampling when they are restarted at or past zero (default: N)");
+
+static atomic_t pebs_restarts = ATOMIC_INIT(0);
+module_param_named(pebs_restarts, pebs_restarts.counter, int, 0444);
+MODULE_PARM_DESC(pebs_restarts, "How often pebs_restart was needed");
+
 /* This is enough to filter the vast majority of currently defined events. */
 #define KVM_PMU_EVENT_FILTER_MAX_EVENTS 300
 
@@ -310,6 +319,28 @@ static bool pmc_pause_counter(struct kvm_pmc *pmc)
 	return pmc->counter < prev_counter;
 }
 
+/*
+ * An overflow of a PEBS counter is due when the counter's value has reached
+ * zero or gone past it: the CPU writes the record at the next event and reloads
+ * the counter from the guest's DS area.  KVM pauses the perf event at every
+ * access to GLOBAL_CTRL, and perf restarts it at its own idea of the period
+ * whenever the vCPU's thread is scheduled in again, so KVM can see such values
+ * here.  Restarting from one would ask perf for a period of about 2^48; perf
+ * cuts it to 2^47 - 1, and the vCPU gets no further records.  Let the overflow
+ * come with the next events instead.
+ */
+static void pmc_restart_due_pebs(struct kvm_pmc *pmc)
+{
+	struct kvm_pmu *pmu = pmc_to_pmu(pmc);
+
+	if (!pebs_restart || !test_bit(pmc->idx, (unsigned long *)&pmu->pebs_enable) ||
+	    pmc->counter > pmc_bitmask(pmc) >> 1)
+		return;
+
+	pmc->counter = pmc_bitmask(pmc);
+	atomic_inc(&pebs_restarts);
+}
+
 static bool pmc_resume_counter(struct kvm_pmc *pmc)
 {
 	if (!pmc->perf_event)
@@ -529,6 +560,8 @@ static int reprogram_counter(struct kvm_pmc *pmc)
 			eventsel |= ARCH_PERFMON_EVENTSEL_INT;
 		new_config = (u64)fixed_ctr_ctrl;
 	}
+
+	pmc_restart_due_pebs(pmc);
 
 	if (pmc->current_config == new_config && pmc_resume_counter(pmc))
 		return 0;
